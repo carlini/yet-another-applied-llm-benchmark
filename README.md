@@ -8,7 +8,9 @@ models side by side — all results stored in SQLite the moment they occur.
 ## Quick start
 
 ```bash
-pip install -r requirements.txt
+uv venv                               # create a virtual environment (.venv)
+source .venv/bin/activate             # activate it (or .\.venv\Scripts\activate on Windows)
+uv pip install -r requirements.txt    # faster drop-in replacement for pip install -r
 cp config.example.yaml config.yaml   # point it at your vLLM/OpenAI-compatible server
 python -m bench serve                # → http://127.0.0.1:8123
 ```
