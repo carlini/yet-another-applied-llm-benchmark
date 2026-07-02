@@ -1,44 +1,21 @@
 [project]
 name = "yet-another-applied-llm-benchmark"
-version = "0.1.0"
-requires-python = ">=3.11"
+version = "2.0.0"
+description = "Live web-app benchmark of real-world LLM programming and agentic tasks"
+requires-python = ">=3.10"
 dependencies = [
-    "docker",
-    "numpy",
-    "Pillow",
-    "openai",
-    "markdown",
-    "pygments",
-    "selenium",
-    "psutil",
-    "requests",
-    "PyYAML",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+    "PyYAML>=6.0",
+    "pydantic>=2.5",
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=0.86.0"]
-vertexai = ["google-cloud-aiplatform>=1.71.1"]
-cohere = ["cohere>=5.21.1"]
-gemini = ["google-generativeai"]
-groq = ["groq>=1.1.2"]
-llama = ["llama-cpp-python"]
-all-providers = [
-    "anthropic>=0.86.0",
-    "google-cloud-aiplatform>=1.71.1",
-    "cohere>=5.21.1",
-    "google-generativeai",
-    "groq>=1.1.2",
-]
+vision = ["selenium>=4.20", "Pillow>=10.0"]
 
 [dependency-groups]
-dev = [
-    "pytest",
-    "pytest-asyncio",
-    "pytest-mock",
-    "pytest-xdist",
-]
+dev = ["pytest>=8.0"]
 
 [tool.pytest.ini_options]
-markers = [
-    "integration: slow integration tests that require Docker and external tooling",
-]
+testpaths = ["framework_tests"]

@@ -1,0 +1,268 @@
+"""SQLite persistence: runs, attempts, steps.
+
+WAL mode + per-thread connections make this safe for the threaded runner.
+Everything the UI shows comes from here, so a run survives restarts and can
+be inspected while it is still going.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    eval_model  TEXT,
+    status      TEXT NOT NULL DEFAULT 'created',
+    -- created | running | pausing | paused | completed | stopped
+    attempts    INTEGER NOT NULL DEFAULT 1,
+    concurrency INTEGER NOT NULL DEFAULT 4,
+    config      TEXT NOT NULL DEFAULT '{}',
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    task        TEXT NOT NULL,
+    idx         INTEGER NOT NULL,           -- attempt number, 0-based
+    status      TEXT NOT NULL DEFAULT 'queued',
+    -- queued | running | passed | failed | error | skipped | interrupted
+    detail      TEXT,                        -- error message / skip reason
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    started_at  REAL,
+    finished_at REAL,
+    UNIQUE(run_id, task, idx)
+);
+
+CREATE TABLE IF NOT EXISTS steps (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id  INTEGER NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
+    idx         INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    node        TEXT NOT NULL,
+    ok          INTEGER,                     -- null = informational
+    input_text  TEXT NOT NULL DEFAULT '',
+    output_text TEXT NOT NULL DEFAULT '',
+    meta        TEXT NOT NULL DEFAULT '{}',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
+CREATE INDEX IF NOT EXISTS idx_steps_attempt ON steps(attempt_id);
+"""
+
+MAX_TEXT = 400_000  # per-field cap so a runaway output can't bloat the db
+
+
+def _clip(text) -> str:
+    if text is None:
+        return ""
+    if isinstance(text, bytes):
+        return f"<{len(text)} bytes>"
+    s = str(text)
+    if len(s) > MAX_TEXT:
+        return s[:MAX_TEXT] + f"\n\n[... clipped, {len(s)} chars total]"
+    return s
+
+
+class Store:
+    def __init__(self, path: str):
+        self.path = path
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        self._local = threading.local()
+        with self._conn() as c:
+            c.executescript(SCHEMA)
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._local.conn = conn
+        return conn
+
+    # ------------------------------------------------------------------
+    # runs
+    # ------------------------------------------------------------------
+
+    def create_run(self, name: str, model: str, eval_model: str | None,
+                   attempts: int, concurrency: int, config: dict,
+                   tasks: list[str]) -> int:
+        now = time.time()
+        conn = self._conn()
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO runs(name, model, eval_model, status, attempts, concurrency,"
+                " config, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (name, model, eval_model, "created", attempts, concurrency,
+                 json.dumps(config), now, now))
+            run_id = cur.lastrowid
+            rows = [(run_id, task, i) for task in tasks for i in range(attempts)]
+            conn.executemany(
+                "INSERT INTO attempts(run_id, task, idx) VALUES(?,?,?)", rows)
+        return run_id
+
+    def get_run(self, run_id: int) -> dict | None:
+        row = self._conn().execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_runs(self) -> list[dict]:
+        rows = self._conn().execute(
+            "SELECT r.*, "
+            " (SELECT COUNT(*) FROM attempts a WHERE a.run_id = r.id) AS total_attempts,"
+            " (SELECT COUNT(*) FROM attempts a WHERE a.run_id = r.id"
+            "   AND a.status IN ('passed','failed','error','skipped')) AS done_attempts,"
+            " (SELECT COUNT(DISTINCT task) FROM attempts a WHERE a.run_id = r.id"
+            "   AND a.status='passed') AS passed_tasks,"
+            " (SELECT COUNT(DISTINCT task) FROM attempts a WHERE a.run_id = r.id) AS total_tasks"
+            " FROM runs r ORDER BY r.id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def update_run(self, run_id: int, **fields) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = time.time()
+        keys = ", ".join(f"{k}=?" for k in fields)
+        with self._conn() as conn:
+            conn.execute(f"UPDATE runs SET {keys} WHERE id=?",
+                         (*fields.values(), run_id))
+
+    def delete_run(self, run_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    # ------------------------------------------------------------------
+    # attempts
+    # ------------------------------------------------------------------
+
+    def queued_attempts(self, run_id: int) -> list[dict]:
+        rows = self._conn().execute(
+            "SELECT * FROM attempts WHERE run_id=? AND status IN ('queued','interrupted')"
+            " ORDER BY idx, id", (run_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def run_attempts(self, run_id: int) -> list[dict]:
+        rows = self._conn().execute(
+            "SELECT id, run_id, task, idx, status, detail, prompt_tokens,"
+            " completion_tokens, started_at, finished_at,"
+            " (SELECT COUNT(*) FROM steps s WHERE s.attempt_id = attempts.id) AS steps"
+            " FROM attempts WHERE run_id=? ORDER BY task, idx", (run_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_attempt(self, attempt_id: int) -> dict | None:
+        row = self._conn().execute("SELECT * FROM attempts WHERE id=?",
+                                   (attempt_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_attempt(self, attempt_id: int, **fields) -> None:
+        keys = ", ".join(f"{k}=?" for k in fields)
+        with self._conn() as conn:
+            conn.execute(f"UPDATE attempts SET {keys} WHERE id=?",
+                         (*fields.values(), attempt_id))
+
+    def reset_attempt(self, attempt_id: int) -> None:
+        """Requeue an attempt and clear its recorded steps."""
+        with self._conn() as conn:
+            conn.execute("DELETE FROM steps WHERE attempt_id=?", (attempt_id,))
+            conn.execute(
+                "UPDATE attempts SET status='queued', detail=NULL, prompt_tokens=0,"
+                " completion_tokens=0, started_at=NULL, finished_at=NULL WHERE id=?",
+                (attempt_id,))
+
+    def mark_interrupted(self) -> int:
+        """At boot: any attempt still 'running' was cut off by a restart."""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE attempts SET status='interrupted' WHERE status='running'")
+            conn.execute(
+                "UPDATE runs SET status='paused', updated_at=? WHERE status IN"
+                " ('running','pausing')", (time.time(),))
+            return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # steps
+    # ------------------------------------------------------------------
+
+    def add_step(self, attempt_id: int, idx: int, kind: str, node: str,
+                 ok, input_text, output_text, meta: dict, duration_ms: int) -> int:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO steps(attempt_id, idx, kind, node, ok, input_text,"
+                " output_text, meta, duration_ms, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (attempt_id, idx, kind, node,
+                 None if ok is None else int(bool(ok)),
+                 _clip(input_text), _clip(output_text),
+                 json.dumps(meta or {}), duration_ms, time.time()))
+            return cur.lastrowid
+
+    def attempt_steps(self, attempt_id: int) -> list[dict]:
+        rows = self._conn().execute(
+            "SELECT * FROM steps WHERE attempt_id=? ORDER BY idx, id",
+            (attempt_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # aggregates
+    # ------------------------------------------------------------------
+
+    def run_summary(self, run_id: int) -> dict:
+        conn = self._conn()
+        counts = {r["status"]: r["n"] for r in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM attempts WHERE run_id=? GROUP BY status",
+            (run_id,))}
+        tasks = conn.execute(
+            "SELECT task,"
+            " SUM(status='passed') AS passed,"
+            " SUM(status='failed') AS failed,"
+            " SUM(status='error') AS errors,"
+            " SUM(status IN ('queued','interrupted')) AS queued,"
+            " SUM(status='running') AS running,"
+            " SUM(status='skipped') AS skipped,"
+            " COUNT(*) AS total"
+            " FROM attempts WHERE run_id=? GROUP BY task ORDER BY task",
+            (run_id,)).fetchall()
+        tokens = conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens),0) AS p,"
+            " COALESCE(SUM(completion_tokens),0) AS c FROM attempts WHERE run_id=?",
+            (run_id,)).fetchone()
+        return {
+            "counts": counts,
+            "tasks": [dict(t) for t in tasks],
+            "tokens": {"prompt": tokens["p"], "completion": tokens["c"]},
+        }
+
+    def compare(self, run_ids: list[int]) -> dict:
+        """Cross-run comparison keyed by task."""
+        conn = self._conn()
+        runs = {}
+        table: dict[str, dict[int, dict]] = {}
+        for rid in run_ids:
+            run = self.get_run(rid)
+            if not run:
+                continue
+            runs[rid] = {"id": rid, "name": run["name"], "model": run["model"],
+                         "status": run["status"], "attempts": run["attempts"]}
+            for row in conn.execute(
+                    "SELECT task, SUM(status='passed') AS passed,"
+                    " SUM(status IN ('passed','failed','error')) AS done,"
+                    " COUNT(*) AS total,"
+                    " SUM(status='error') AS errors"
+                    " FROM attempts WHERE run_id=? GROUP BY task", (rid,)):
+                table.setdefault(row["task"], {})[rid] = {
+                    "passed": row["passed"], "done": row["done"],
+                    "total": row["total"], "errors": row["errors"],
+                }
+        return {"runs": list(runs.values()), "tasks": table}
