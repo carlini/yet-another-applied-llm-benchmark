@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import random
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,8 +18,38 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-RETRY_BACKOFF = [5, 10, 20, 40, 60]
+# Exponential backoff for 429 (overload) and transient 5xx / connection errors.
+# Delay for retry n = min(BASE * 2**n, CAP), plus jitter. Honors Retry-After.
+RETRY_BASE = 2.0        # seconds
+RETRY_CAP = 120.0       # max single sleep
+MAX_RETRIES = 8         # total attempts = MAX_RETRIES + 1
 DEFAULT_TIMEOUT = 1800  # generous: big local models can be slow at full context
+
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+def _backoff_delay(attempt: int, retry_after: float | None = None) -> float:
+    """Full-jitter exponential backoff. `attempt` is 0-based (0 = first retry)."""
+    if retry_after is not None and retry_after > 0:
+        # respect server hint, but still add a little jitter and cap it
+        return min(retry_after, RETRY_CAP) + random.uniform(0, 1.0)
+    ceiling = min(RETRY_BASE * (2 ** attempt), RETRY_CAP)
+    return random.uniform(0, ceiling)
+
+
+def _parse_retry_after(response: "httpx.Response") -> float | None:
+    val = response.headers.get("retry-after")
+    if not val:
+        return None
+    try:
+        return float(val)  # delta-seconds form
+    except ValueError:
+        try:  # HTTP-date form
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(val)
+            return max(0.0, dt.timestamp() - time.time())
+        except Exception:
+            return None
 
 
 class LLMError(RuntimeError):
@@ -92,23 +123,38 @@ class ChatModel:
             payload["max_tokens"] = max_tokens
 
         last_err: Exception | None = None
-        for attempt, backoff in enumerate([0] + RETRY_BACKOFF):
-            if backoff:
-                time.sleep(backoff)
+        for attempt in range(MAX_RETRIES + 1):
             start = time.time()
             try:
                 r = self._http().post("/chat/completions", json=payload)
             except httpx.HTTPError as e:
+                # connection reset / read timeout / DNS: retry with backoff
                 last_err = e
-                log.warning("LLM connection error (attempt %d): %s", attempt + 1, e)
-                continue
+                if attempt < MAX_RETRIES:
+                    delay = _backoff_delay(attempt)
+                    log.warning("LLM connection error (try %d/%d), retrying in %.1fs: %s",
+                                attempt + 1, MAX_RETRIES + 1, delay, e)
+                    time.sleep(delay)
+                    continue
+                break
             duration_ms = int((time.time() - start) * 1000)
-            if r.status_code in (429, 500, 502, 503, 504):
+
+            if r.status_code in RETRYABLE_STATUS:
                 last_err = LLMError(f"HTTP {r.status_code}: {r.text[:500]}")
-                log.warning("LLM transient error (attempt %d): HTTP %s", attempt + 1, r.status_code)
-                continue
+                if attempt < MAX_RETRIES:
+                    retry_after = _parse_retry_after(r)
+                    delay = _backoff_delay(attempt, retry_after)
+                    label = "overloaded (429)" if r.status_code == 429 else f"HTTP {r.status_code}"
+                    log.warning("LLM %s (try %d/%d), backing off %.1fs%s",
+                                label, attempt + 1, MAX_RETRIES + 1, delay,
+                                f" (Retry-After={retry_after}s)" if retry_after else "")
+                    time.sleep(delay)
+                    continue
+                break
+
             if r.status_code != 200:
                 raise LLMError(f"HTTP {r.status_code}: {r.text[:2000]}")
+
             data = r.json()
             try:
                 choice = data["choices"][0]
@@ -126,7 +172,7 @@ class ChatModel:
                 duration_ms=duration_ms,
                 model=data.get("model", self.model_id),
             )
-        raise LLMError(f"LLM request failed after retries: {last_err}")
+        raise LLMError(f"LLM request failed after {MAX_RETRIES + 1} attempts: {last_err}")
 
 
 def _image_to_png_bytes(image) -> bytes:

@@ -14,11 +14,11 @@ Task files look like the original benchmark:
 """
 
 from .core.context import EVAL_LLM, LLM, PYTHON_ENV, VISION_EVAL_LLM
-from .core.nodes import (AndNode, BashRun, ContainsIntEvaluator, CppRun, CRun,
-                         Echo, EqualEvaluator, ExtractCode, ExtractJSON,
-                         JSONSubsetEvaluator, LLMConversation, LLMRun,
-                         LLMVisionRun, MakeFile, MakeFilesFromJSON, Node,
-                         NotNode, OrNode, PyEvaluator, PyFunc, PythonRun,
+from .core.nodes import (AgentRun, AndNode, BashRun, ContainsIntEvaluator,
+                         CppRun, CRun, Echo, EqualEvaluator, ExtractCode,
+                         ExtractJSON, JSONSubsetEvaluator, LLMConversation,
+                         LLMRun, LLMVisionRun, MakeFile, MakeFilesFromJSON,
+                         Node, NotNode, OrNode, PyEvaluator, PyFunc, PythonRun,
                          RegexEvaluator, RustRun, SeleniumDraw,
                          SendStdoutReceiveStdin, Setup, SQLRun, StartDockerJob,
                          StringNode, SubstringEvaluator, SwiftRun, TerminalRun,
@@ -32,7 +32,7 @@ __all__ = [
     "Setup", "PyEvaluator", "MakeFile", "MakeFilesFromJSON",
     "PythonRun", "SwiftRun", "SQLRun", "BashRun", "TerminalRun",
     "RustRun", "CRun", "CppRun",
-    "StartDockerJob", "SendStdoutReceiveStdin",
+    "StartDockerJob", "SendStdoutReceiveStdin", "AgentRun",
     "SubstringEvaluator", "RegexEvaluator", "ContainsIntEvaluator",
     "EqualEvaluator", "JSONSubsetEvaluator", "SeleniumDraw",
     "LLM", "EVAL_LLM", "VISION_EVAL_LLM", "PYTHON_ENV",

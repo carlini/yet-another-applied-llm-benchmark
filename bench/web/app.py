@@ -61,6 +61,21 @@ def create_app(config_path: str | None = None, base_dir: str | None = None) -> F
 
     @app.get("/api/state")
     def state():
+        warnings = []
+        if not config.defaults.eval_model:
+            judge_tasks = sum(
+                1 for t in registry.tasks.values()
+                if any(getattr(n, "which_llm", None) == "eval_llm" for n in t.pipeline.walk()))
+            if judge_tasks:
+                warnings.append(
+                    f"No judge model configured (defaults.eval_model). "
+                    f"{judge_tasks} tasks use an LLM judge and will grade the model "
+                    f"under test with itself — set a different eval_model for trustworthy scores.")
+        if not config.defaults.vision_eval_model:
+            vision_tasks = sum(1 for t in registry.tasks.values() if t.needs_vision)
+            if vision_tasks:
+                warnings.append(
+                    f"No vision_eval_model configured — {vision_tasks} visual tasks will be skipped.")
         return {
             "models": config.model_names(),
             "eval_model": config.defaults.eval_model,
@@ -70,6 +85,7 @@ def create_app(config_path: str | None = None, base_dir: str | None = None) -> F
             "tags": registry.all_tags(),
             "task_count": len(registry.tasks),
             "task_errors": registry.errors,
+            "warnings": warnings,
         }
 
     @app.get("/api/tasks")

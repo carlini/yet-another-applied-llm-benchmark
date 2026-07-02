@@ -44,6 +44,10 @@ RUN curl https://bootstrap.pypa.io/get-pip.py -o get-pip.py && \
 # Create symlinks for python and python3
 RUN ln -sf /usr/bin/python3.12 /usr/bin/python
 RUN ln -sf /usr/bin/python3.12 /usr/bin/python3
+# python3-config is needed by CPython C-extension build tasks (Python.h / --cflags).
+# deadsnakes ships it as python3.12-config; expose it under the generic names.
+RUN ln -sf /usr/bin/python3.12-config /usr/bin/python3-config \
+ && ln -sf /usr/bin/python3.12-config /usr/bin/python-config
 
 RUN python -m pip install --upgrade pip
 # Install required Python packages using pip

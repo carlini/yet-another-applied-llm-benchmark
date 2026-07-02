@@ -199,6 +199,8 @@ async function viewHome() {
         ` · <span style="color:var(--orange)">${Object.keys(STATE.task_errors).length} task modules failed to import</span>` : ""}
       · judge model: <span class="mono">${esc(STATE?.eval_model || "same as test model")}</span>
     </div>
+    ${(STATE && STATE.warnings && STATE.warnings.length) ? STATE.warnings.map(w =>
+      `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:#3a2e12;color:#ffd75e">⚠ ${esc(w)}</div>`).join("") : ""}
   </div>
   <div class="panel"><h2>Runs</h2><div id="runs">loading…</div></div>`;
   $("#nr-go").onclick = async () => {

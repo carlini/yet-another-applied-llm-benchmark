@@ -91,14 +91,40 @@ multi-turn, StartDockerJob/SendStdoutReceiveStdin for interactive terminal
 agents, Setup/PyEvaluator for container state, etc.). Use "Reload tasks" via
 `POST /api/tasks/reload` or restart the server to pick up new files.
 
+### Agentic (Claude-Code style) tasks
+
+`AgentRun` gives the model a real tool-use loop in its sandbox —
+`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `finish` — and
+lets it work autonomously until done, graded on the workspace end-state:
+
+```python
+TestFixIt = (
+    Setup(make_broken_repo)
+    >> "Fix the bug in ./proj so `pytest` passes. Verify before finishing."
+    >> AgentRun(max_turns=16)
+    >> PyEvaluator(tests_now_pass)
+)
+```
+
+Tool calls use a portable JSON-in-a-fenced-block protocol (no provider-specific
+function-calling API needed), so any local model works. See the `agent_*`
+tasks. Every turn and tool observation shows up live in the attempt view.
+
+### Reliability
+
+The LLM client retries `429` (overload) and transient `5xx`/connection errors
+with **full-jitter exponential backoff**, honoring `Retry-After` — so a busy
+vLLM server slows the run down instead of failing attempts.
+
 ## Architecture
 
 ```
 bench/
   core/nodes.py      pipeline DSL (immutable nodes, per-attempt Context)
+  core/agent.py      Claude-Code-style tool-use loop (AgentRun)
   core/extract.py    robust code/JSON/thinking-token parsers
   core/sandbox.py    docker/podman via CLI, one container per attempt
-  llm/client.py      OpenAI-compatible client (httpx, retries, usage)
+  llm/client.py      OpenAI-compatible client (httpx, 429 backoff, usage)
   registry.py        task discovery from tasks/
   store.py           SQLite (WAL): runs / attempts / steps
   runner.py          thread-pool orchestrator: concurrency, pause/resume

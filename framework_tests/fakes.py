@@ -28,13 +28,18 @@ class FakeSandbox:
         for name, data in files.items():
             if isinstance(data, str):
                 data = data.encode()
-            (self.dir / name).write_bytes(data)
+            target = self.dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
     def run(self, files, cmd, out_bytes=False, timeout=30):
         self.ensure_started()
         self.put_files(files or {})
         if cmd and cmd[0] in ("python3", "python"):
             cmd = [sys.executable] + cmd[1:]
+        # normalize `bash -lc` -> `bash -c` (login shell not needed locally)
+        if len(cmd) >= 2 and cmd[0] == "bash" and cmd[1] == "-lc":
+            cmd = ["bash", "-c"] + cmd[2:]
         try:
             r = subprocess.run(cmd, cwd=self.dir, capture_output=True, timeout=timeout)
             out = (r.stdout or b"") + (r.stderr or b"")

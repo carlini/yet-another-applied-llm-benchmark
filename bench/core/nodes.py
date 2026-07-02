@@ -467,11 +467,36 @@ class MakeFile(Node):
 
 class MakeFilesFromJSON(Node):
     def run(self, ctx, value):
+        obj = None
         try:
             obj = json.loads(value)
-        except json.JSONDecodeError:
-            obj = {}
-        files = {k: (v if isinstance(v, bytes) else str(v).encode()) for k, v in obj.items()}
+        except (json.JSONDecodeError, TypeError):
+            # tolerate fenced / prose-wrapped JSON
+            for cand in ex.extract_json_candidates(value if isinstance(value, str) else ""):
+                try:
+                    obj = json.loads(cand)
+                    break
+                except json.JSONDecodeError:
+                    continue
+
+        if not isinstance(obj, dict):
+            # a JSON array or scalar isn't a filename→content map: don't crash,
+            # just record the shape mismatch and fail this path cleanly.
+            ctx.record(StepRecord(
+                "run", "MakeFilesFromJSON", _preview(value),
+                f"expected a JSON object of filename→content, got {type(obj).__name__}",
+                ok=False))
+            yield ""
+            return
+
+        files = {}
+        for k, v in obj.items():
+            if isinstance(v, bytes):
+                files[str(k)] = v
+            elif isinstance(v, str):
+                files[str(k)] = v.encode()
+            else:  # numbers/bools/nested — serialize back to JSON text
+                files[str(k)] = json.dumps(v).encode()
         sandbox = ctx.require_sandbox()
         out = sandbox.run(files, ["true"]) if files else ""
         ctx.record(StepRecord("run", "MakeFilesFromJSON", _preview(value),
@@ -600,6 +625,29 @@ class CppRun(_ExecNode):
         return ({"main.cpp": code.encode(),
                  "main.sh": b"g++ -o a.out main.cpp -lm\n./a.out"},
                 ["bash", "main.sh"])
+
+
+class AgentRun(Node):
+    """Claude-Code-style autonomous tool-use loop.
+
+    The incoming value is the task goal (a string). The model is given bash /
+    read_file / write_file / edit_file / list_files / finish tools and works in
+    its sandbox until it finishes or hits `max_turns`. Grade the result with a
+    following evaluator that inspects the workspace end-state (e.g. PyEvaluator
+    or `BashRun` + SubstringEvaluator).
+    """
+
+    def __init__(self, max_turns=None, extra_tools=None, goal=None):
+        from .agent import DEFAULT_MAX_TURNS
+        self.max_turns = max_turns or DEFAULT_MAX_TURNS
+        self.extra_tools = extra_tools
+        self.goal = goal   # optional: pin the goal instead of using the piped value
+
+    def run(self, ctx, value):
+        from .agent import run_agent
+        goal = self.goal if self.goal is not None else (value if isinstance(value, str) else str(value))
+        summary = run_agent(ctx, goal, max_turns=self.max_turns, extra_tools=self.extra_tools)
+        yield summary
 
 
 class StartDockerJob(Node):
@@ -771,7 +819,7 @@ def run_pipeline(root: Node, ctx: Context) -> tuple[bool, object]:
 
 def requires_sandbox(root: Node) -> bool:
     sandbox_types = (Setup, PyEvaluator, MakeFile, MakeFilesFromJSON, _ExecNode,
-                     TerminalRun, StartDockerJob, SendStdoutReceiveStdin)
+                     TerminalRun, StartDockerJob, SendStdoutReceiveStdin, AgentRun)
     return any(isinstance(n, sandbox_types) for n in root.walk())
 
 
