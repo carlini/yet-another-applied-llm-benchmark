@@ -1,43 +1,30 @@
-# Project-Specific Instructions for Yet Another Applied LLM Benchmark
+# Project instructions — Applied LLM Benchmark v2
 
-## Environment Setup
+## What this is
 
-### Required Conda Environment
-- **IMPORTANT**: Always activate the `yetanother` conda environment before running Python scripts in this project
-- Command: `conda activate yetanother`
-- This environment contains the necessary dependencies for running the LLM benchmark tests
+A live-web-app LLM benchmark. FastAPI + SQLite + thread-pool runner in
+`bench/`, ~150 task definitions in `tasks/`, framework tests in
+`framework_tests/`. The old implementation lives untouched in `legacy/` —
+never modify it, it is reference-only.
 
-## Running Tests
+## Environment
 
-### ⚠️ IMPORTANT: Production Test Execution Limitations
+- Plain `python3` with `pip install -r requirements.txt` (no conda needed).
+- Start the app: `python -m bench serve` → http://127.0.0.1:8123
+- Framework tests: `python -m pytest framework_tests/` — fast (<10 s), no
+  GPU/docker needed (uses the dummy model + FakeSandbox).
 
-**DO NOT run `main.py --run-tests` without timeout for testing purposes!**
+## Rules
 
-```bash
-# ❌ NEVER run this without timeout - will take HOURS to complete:
-python main.py --model openai_Qwen3-235B-A22B-Instruct-2507 --run-tests --parallel=1
-
-# ✅ Only acceptable for compilation/startup checking (max 10-30s timeout):
-conda activate yetanother && timeout 10s python main.py --model openai_Qwen3-235B-A22B-Instruct-2507 --run-tests --parallel=1
-```
-
-**Why this limitation exists:**
-- `main.py --run-tests` executes ALL ~120 benchmark tests
-- Each test requires GPU inference and can take minutes to complete
-- Full execution takes **hours** and consumes significant computational resources
-- Only use short timeouts to verify compilation/startup, not actual functionality
-
-### For Development Testing
-
-See [TESTS.md](./TESTS.md) for the complete test execution guide, including fast unit tests, Docker integration tests, and CI/CD recommendations.
-
-## Visual Test Handling
-
-- VISUAL tests (using `LLMVisionRun`) are automatically detected and **completely skipped** when `vision_eval_llm` is set to `None` in `llm.py`
-- Tests that require vision capabilities are not executed at all, preventing unnecessary API calls and execution time
-- The system displays "SKIP: [test_name] (requires vision LLM but none configured)" messages for skipped tests
-- This ensures efficient benchmark execution and prevents errors when vision model dependencies are not available
-
-## Project Context
-
-This benchmark framework evaluates LLM capabilities on real-world programming tasks using a dataflow DSL. It includes security-first design with Docker/Podman isolation and comprehensive test coverage across multiple programming languages and domains.
+- **Never run a real benchmark to "test" changes** — real runs need a GPU
+  server and take hours. Use the `dummy` model and `framework_tests/`.
+- LLM-generated code executes only inside the docker/podman sandbox
+  (`bench/core/sandbox.py`, one container per attempt). Don't add code paths
+  that execute model output on the host.
+- Task files in `tasks/` follow the `from bench.dsl import *` +
+  `DESCRIPTION` / `TAGS` / `Test* = pipeline` convention; discovery is
+  automatic (`bench/registry.py`).
+- Node classes are immutable config; all mutable per-attempt state belongs in
+  `bench/core/context.py:Context`. This invariant is what makes concurrent
+  attempts safe — keep it.
+- Results DB: `results/bench.db` (SQLite, WAL). Schema in `bench/store.py`.

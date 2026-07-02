@@ -6,3 +6,7 @@ tests/__pycache__
 .aider*
 .env
 __pycache__
+results/
+*.db
+*.db-wal
+*.db-shm

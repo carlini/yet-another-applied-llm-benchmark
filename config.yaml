@@ -1,58 +1,33 @@
-# Yet Another Applied LLM Benchmark - Configuration
-# YAML format for better readability and inline documentation
+# Applied LLM Benchmark — configuration
+# (your old config was preserved at legacy/config.old.yaml)
 
-# Container backend (docker or podman)
-container: docker
+models:
+  # Your vLLM server (endpoint carried over from the old config).
+  # Set `model` to the exact id your server reports:
+  #   curl http://192.168.0.24:8080/v1/models
+  - name: qwen3.6-27b
+    model: Qwen/Qwen3.6-27B        # <-- adjust to your served model id
+    api_base: http://192.168.0.24:8080/v1
+    hparams:
+      max_tokens: 65536
+      # extra_body:
+      #   chat_template_kwargs:
+      #     thinking_budget: 32768
 
-# Optional system prompt applied to all models
+  # Framework self-test model — runs without any GPU/server.
+  - name: dummy
+    provider: dummy
+
+defaults:
+  attempts: 2          # pass@k attempts per task; override per run in the UI
+  concurrency: 4       # parallel attempts; adjustable live while running
+  eval_model: null     # judge model (name from models list); null = model under test
+  vision_eval_model: null
+
+sandbox:
+  backend: auto        # docker | podman | auto
+  image: llm-benchmark-image
+  network: true
+
 system_prompt: ""
-
-# Global hyperparameters applied to all models (can be overridden per provider)
-hparams:
-  max_tokens: 65536
-  reasoning_effort: "high"
-
-# Model provider configurations
-llms:
-  # Google Vertex AI
-  vertexai:
-    project_id: "TODO"
-
-  # OpenAI-compatible API (main endpoint with thinking budget support)
-  openai:
- #   api_key: "sk-12345"
-    api_base: "http://192.168.0.24:8080/v1"
-    # Provider-specific parameters
-    # hparams:
-    #   extra_body:
-    #     chat_template_kwargs:
-    #       thinking_budget: 32768 # Thinking tokens budget for reasoning models
-
-  # OpenAI-compatible API (evaluation endpoint)
-  openai_eval:
-#    api_key: "sk-12345"
-    api_base: "http://192.168.0.24:8080/v1"
-
-  # Mistral AI
-  mistral:
-    api_key: "TODO"
-
-  # Cohere
-  cohere:
-    api_key: "TODO"
-
-  # Anthropic Claude
-  anthropic:
-    api_key: "TODO"
-
-  # Moonshot AI
-  moonshot:
-    api_key: "TODO"
-
-  # Groq
-  groq:
-    api_key: "TODO"
-
-  # Local Ollama instance
-  ollama:
-    api_base: "http://192.168.0.121:11434"
+db_path: results/bench.db

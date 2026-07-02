@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Applied LLM Benchmark</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171c22; --panel2: #1d242c; --border: #2a333e;
+    --text: #d7dee7; --dim: #8494a6; --accent: #4da3ff; --green: #2ecc71;
+    --red: #e74c3c; --yellow: #f1c40f; --orange: #e67e22; --purple: #9b59b6;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; align-items: center; gap: 24px; padding: 12px 24px;
+           background: var(--panel); border-bottom: 1px solid var(--border);
+           position: sticky; top: 0; z-index: 10; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
+  header nav a { color: var(--dim); margin-right: 16px; font-weight: 500; }
+  header nav a.active, header nav a:hover { color: var(--text); text-decoration: none; }
+  #conn { margin-left: auto; font-size: 12px; color: var(--dim); }
+  #conn.ok::before { content: "●"; color: var(--green); margin-right: 6px; }
+  #conn.bad::before { content: "●"; color: var(--red); margin-right: 6px; }
+  main { padding: 20px 24px 80px; max-width: 1400px; margin: 0 auto; }
+  .panel { background: var(--panel); border: 1px solid var(--border);
+           border-radius: 10px; padding: 16px 18px; margin-bottom: 18px; }
+  .panel h2 { margin: 0 0 12px; font-size: 15px; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; color: var(--dim); font-weight: 500; font-size: 12px;
+       text-transform: uppercase; letter-spacing: .5px; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  tr:hover td { background: var(--panel2); }
+  input, select, button, textarea {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; font: inherit; }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+  button { cursor: pointer; font-weight: 500; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #08141f; border-color: var(--accent); }
+  button.danger { color: var(--red); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--dim); }
+  .badge { display: inline-block; padding: 1px 9px; border-radius: 999px;
+           font-size: 12px; font-weight: 600; }
+  .badge.running   { background: #103a5c; color: #6fc1ff; }
+  .badge.pausing   { background: #4d3d10; color: #ffd75e; }
+  .badge.paused    { background: #4d3d10; color: #ffd75e; }
+  .badge.completed { background: #12421f; color: #58d68d; }
+  .badge.stopped   { background: #3c2a33; color: #d8a0b3; }
+  .badge.created   { background: #2a333e; color: var(--dim); }
+  .cell { width: 21px; height: 21px; border-radius: 4px; display: inline-block;
+          margin: 1px; cursor: pointer; vertical-align: middle;
+          background: var(--panel2); border: 1px solid var(--border); }
+  .cell.passed  { background: var(--green); border-color: var(--green); }
+  .cell.failed  { background: var(--red); border-color: var(--red); }
+  .cell.error   { background: var(--orange); border-color: var(--orange); }
+  .cell.running { background: var(--accent); border-color: var(--accent);
+                  animation: pulse 1.1s ease-in-out infinite; }
+  .cell.skipped { background: #4a4458; border-color: #4a4458; }
+  .cell.interrupted { background: var(--yellow); border-color: var(--yellow); }
+  @keyframes pulse { 50% { opacity: .45; } }
+  .taskgrid td.tname { font-family: var(--mono); font-size: 12.5px; max-width: 420px;
+                       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progressbar { height: 8px; border-radius: 4px; background: var(--panel2);
+                 overflow: hidden; display: flex; margin: 10px 0; }
+  .progressbar div { height: 100%; }
+  pre { background: #0b0e12; border: 1px solid var(--border); border-radius: 8px;
+        padding: 12px; overflow: auto; font-family: var(--mono); font-size: 12.5px;
+        white-space: pre-wrap; word-break: break-word; max-height: 480px; margin: 6px 0; }
+  .step { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px;
+          overflow: hidden; }
+  .step > .head { display: flex; gap: 10px; align-items: center; padding: 8px 12px;
+                  background: var(--panel2); cursor: pointer; }
+  .step .kind { font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+                padding: 1px 8px; border-radius: 4px; background: var(--border); color: var(--dim); }
+  .step .kind.llm { color: #6fc1ff; } .step .kind.eval { color: #58d68d; }
+  .step .kind.run { color: #ffb45e; } .step .kind.extract { color: #c39bd3; }
+  .step .ok  { color: var(--green); font-weight: 700; }
+  .step .bad { color: var(--red); font-weight: 700; }
+  .step .body { padding: 10px 12px; display: none; }
+  .step.open .body { display: block; }
+  .muted { color: var(--dim); } .mono { font-family: var(--mono); }
+  .statgrid { display: flex; gap: 26px; flex-wrap: wrap; margin-bottom: 8px; }
+  .stat b { font-size: 20px; display: block; }
+  .stat span { font-size: 12px; color: var(--dim); }
+  #feed { font-family: var(--mono); font-size: 12px; max-height: 200px; overflow: auto; }
+  #feed div { padding: 1px 0; color: var(--dim); }
+  .legend span { margin-right: 14px; font-size: 12px; color: var(--dim); }
+  .taskpick { max-height: 300px; overflow: auto; border: 1px solid var(--border);
+              border-radius: 8px; padding: 8px; }
+  .taskpick label { display: block; font-family: var(--mono); font-size: 12.5px;
+                    padding: 1px 4px; }
+  .cmp td.win { color: var(--green); font-weight: 700; }
+  .cmp td.lose { color: var(--red); }
+  .cmp td.num { text-align: center; font-family: var(--mono); }
+  .tagchip { display: inline-block; background: var(--panel2); border: 1px solid var(--border);
+             border-radius: 999px; padding: 0 8px; font-size: 11px; color: var(--dim);
+             margin: 1px 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚡ Applied LLM Benchmark</h1>
+  <nav>
+    <a href="#/" data-nav="home">Runs</a>
+    <a href="#/tasks" data-nav="tasks">Tasks</a>
+    <a href="#/compare" data-nav="compare">Compare</a>
+  </nav>
+  <span id="conn" class="bad">connecting…</span>
+</header>
+<main id="app"></main>
+
+<script>
+"use strict";
+const $ = sel => document.querySelector(sel);
+const app = $("#app");
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const api = async (path, opts) => {
+  const r = await fetch(path, opts ? {headers:{"Content-Type":"application/json"}, ...opts} : undefined);
+  if (!r.ok) { let d=""; try{ d=(await r.json()).detail; }catch(e){} throw new Error(d || r.statusText); }
+  return r.json();
+};
+const post = (path, body) => api(path, {method:"POST", body: body!==undefined? JSON.stringify(body):undefined});
+const fmtDur = s => { if (s==null) return "–"; if (s<60) return s.toFixed(0)+"s";
+  const m = Math.floor(s/60); return m<60 ? `${m}m ${(s%60).toFixed(0)}s` : `${Math.floor(m/60)}h ${m%60}m`; };
+const fmtTs = t => t ? new Date(t*1000).toLocaleString() : "–";
+const fmtTok = n => n>1e6 ? (n/1e6).toFixed(1)+"M" : n>1e3 ? (n/1e3).toFixed(1)+"k" : String(n||0);
+
+let STATE = null;          // /api/state
+let currentView = null;    // {name, id, refresh()}
+let refreshTimer = null;
+
+// ---------- live events -------------------------------------------------
+let es = null;
+function connectSSE() {
+  es = new EventSource("/api/events");
+  es.onopen  = () => { const c=$("#conn"); c.className="ok"; c.textContent="live"; };
+  es.onerror = () => { const c=$("#conn"); c.className="bad"; c.textContent="reconnecting…"; };
+  es.onmessage = ev => {
+    let data; try { data = JSON.parse(ev.data); } catch(e) { return; }
+    if (currentView && currentView.onEvent) currentView.onEvent(data);
+  };
+}
+function scheduleRefresh(ms=350) {   // debounce bursts of events
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer=null;
+    if (currentView && currentView.refresh) currentView.refresh(); }, ms);
+}
+
+// ---------- router -------------------------------------------------------
+window.addEventListener("hashchange", route);
+async function route() {
+  if (!STATE) { try { STATE = await api("/api/state"); } catch(e) {} }
+  const h = location.hash || "#/";
+  document.querySelectorAll("[data-nav]").forEach(a => a.classList.remove("active"));
+  let m;
+  if ((m = h.match(/^#\/run\/(\d+)/)))          viewRun(+m[1]);
+  else if ((m = h.match(/^#\/attempt\/(\d+)/))) viewAttempt(+m[1]);
+  else if (h.startsWith("#/tasks"))   { $("[data-nav=tasks]").classList.add("active"); viewTasks(); }
+  else if (h.startsWith("#/compare")) { $("[data-nav=compare]").classList.add("active"); viewCompare(); }
+  else { $("[data-nav=home]").classList.add("active"); viewHome(); }
+}
+
+// ---------- home: runs list + new run ------------------------------------
+async function viewHome() {
+  currentView = { name:"home",
+    refresh: renderRuns,
+    onEvent: d => { if (d.type==="run"||d.type==="attempt") scheduleRefresh(500); } };
+  const models = STATE ? STATE.models : [];
+  const tags = STATE ? STATE.tags : [];
+  app.innerHTML = `
+  <div class="panel">
+    <h2>New run</h2>
+    <div class="row" style="align-items:flex-end">
+      <div class="field"><label>Model (from config.yaml)</label>
+        <select id="nr-model">${models.map(m=>`<option>${esc(m)}</option>`).join("")}
+        </select></div>
+      <div class="field"><label>Run name (optional)</label>
+        <input id="nr-name" placeholder="auto"></div>
+      <div class="field"><label>Attempts per task</label>
+        <input id="nr-attempts" type="number" min="1" max="10" value="${STATE?STATE.defaults.attempts:1}" style="width:80px"></div>
+      <div class="field"><label>Concurrency</label>
+        <input id="nr-conc" type="number" min="1" max="16" value="${STATE?STATE.defaults.concurrency:4}" style="width:80px"></div>
+      <div class="field"><label>Filter by tags (optional)</label>
+        <select id="nr-tags" multiple size="1" style="min-width:150px">
+          ${tags.map(t=>`<option>${esc(t)}</option>`).join("")}</select></div>
+      <button class="primary" id="nr-go">Start run</button>
+    </div>
+    <div class="muted" style="margin-top:8px">
+      ${STATE ? STATE.task_count : "?"} tasks loaded
+      ${STATE && Object.keys(STATE.task_errors||{}).length ?
+        ` · <span style="color:var(--orange)">${Object.keys(STATE.task_errors).length} task modules failed to import</span>` : ""}
+      · judge model: <span class="mono">${esc(STATE?.eval_model || "same as test model")}</span>
+    </div>
+  </div>
+  <div class="panel"><h2>Runs</h2><div id="runs">loading…</div></div>`;
+  $("#nr-go").onclick = async () => {
+    const tagsSel = [...$("#nr-tags").selectedOptions].map(o=>o.value);
+    const btn = $("#nr-go"); btn.disabled = true;
+    try {
+      const r = await post("/api/runs", {
+        model: $("#nr-model").value, name: $("#nr-name").value,
+        attempts: +$("#nr-attempts").value, concurrency: +$("#nr-conc").value,
+        tags: tagsSel.length ? tagsSel : null });
+      location.hash = `#/run/${r.run_id}`;
+    } catch(e) { alert(e.message); btn.disabled = false; }
+  };
+  renderRuns();
+}
+
+async function renderRuns() {
+  if (!currentView || currentView.name!=="home") return;
+  const runs = await api("/api/runs");
+  const el = $("#runs"); if (!el) return;
+  if (!runs.length) { el.innerHTML = `<div class="muted">No runs yet — start one above.</div>`; return; }
+  el.innerHTML = `<table><tr><th>#</th><th>Name</th><th>Model</th><th>Status</th>
+    <th>Progress</th><th>Score</th><th>Created</th><th></th></tr>` +
+    runs.map(r => {
+      const pct = r.total_attempts ? Math.round(100*r.done_attempts/r.total_attempts) : 0;
+      return `<tr>
+        <td class="mono">${r.id}</td>
+        <td><a href="#/run/${r.id}">${esc(r.name)}</a></td>
+        <td class="mono">${esc(r.model)}</td>
+        <td><span class="badge ${r.status}">${r.status}</span></td>
+        <td class="mono">${r.done_attempts}/${r.total_attempts} (${pct}%)</td>
+        <td class="mono">${r.passed_tasks}/${r.total_tasks}</td>
+        <td class="muted">${fmtTs(r.created_at)}</td>
+        <td><button class="danger" onclick="delRun(${r.id})" title="delete">✕</button></td>
+      </tr>`; }).join("") + `</table>`;
+}
+window.delRun = async id => {
+  if (!confirm(`Delete run ${id} and all its results?`)) return;
+  try { await api(`/api/runs/${id}`, {method:"DELETE"}); renderRuns(); }
+  catch(e) { alert(e.message); }
+};
+
+// ---------- run detail ----------------------------------------------------
+async function viewRun(id) {
+  let feed = [];
+  currentView = { name:"run", id,
+    refresh: () => renderRun(id),
+    onEvent: d => {
+      if (d.run_id !== id) return;
+      if (d.type==="step")
+        pushFeed(`${esc(d.task)} · ${esc(d.node)} ${d.ok===false?"✗":d.ok===true?"✓":""}: ${esc((d.preview||"").slice(0,160))}`);
+      if (d.type==="attempt")
+        pushFeed(`<b>${esc(d.task)}#${d.idx+1} → ${esc(d.status)}</b>${d.duration?` (${fmtDur(d.duration)})`:""}`);
+      if (d.type==="run"||d.type==="attempt") scheduleRefresh();
+    }};
+  function pushFeed(html) {
+    feed.push(`<div>[${new Date().toLocaleTimeString()}] ${html}</div>`);
+    if (feed.length>300) feed = feed.slice(-300);
+    const el = $("#feed"); if (el) { el.innerHTML = feed.join(""); el.scrollTop = el.scrollHeight; }
+  }
+  app.innerHTML = `<div class="panel" id="run-head">loading…</div>
+    <div class="panel"><h2>Live activity</h2><div id="feed" class="muted">waiting for events…</div></div>
+    <div class="panel"><h2>Tasks</h2>
+      <div class="legend">
+        <span><i class="cell passed"></i> passed</span><span><i class="cell failed"></i> failed</span>
+        <span><i class="cell error"></i> error</span><span><i class="cell running"></i> running</span>
+        <span><i class="cell interrupted"></i> interrupted</span>
+        <span><i class="cell skipped"></i> skipped</span><span><i class="cell"></i> queued</span>
+        &nbsp;·&nbsp; <label><input type="checkbox" id="flt-fail"> only not-passed</label>
+      </div>
+      <div id="run-grid">loading…</div></div>`;
+  $("#flt-fail") && ($("#flt-fail").onchange = () => renderRun(id));
+  renderRun(id);
+}
+
+async function renderRun(id) {
+  if (!currentView || currentView.name!=="run" || currentView.id!==id) return;
+  let data;
+  try { data = await api(`/api/runs/${id}`); } catch(e) { app.innerHTML = `<div class="panel">${esc(e.message)}</div>`; return; }
+  const {run, summary, attempts} = data;
+  const counts = summary.counts || {};
+  const total = attempts.length;
+  const done = (counts.passed||0)+(counts.failed||0)+(counts.error||0)+(counts.skipped||0);
+  const tasksPassed = summary.tasks.filter(t=>t.passed>0).length;
+  const taskDone = summary.tasks.filter(t=>t.queued===0&&t.running===0).length;
+  const isActive = ["running","pausing"].includes(run.status);
+
+  const head = $("#run-head"); if (!head) return;
+  head.innerHTML = `
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2 style="margin-bottom:2px">${esc(run.name)} <span class="badge ${run.status}">${run.status}</span></h2>
+        <span class="muted mono">model: ${esc(run.model)} · judge: ${esc(run.eval_model||"same")} ·
+          ${run.attempts} attempt(s)/task</span>
+      </div>
+      <div class="row">
+        ${run.status==="running"||run.status==="pausing" ?
+          `<button onclick="runCmd(${id},'pause')">⏸ Pause</button>` :
+          `<button class="primary" onclick="runCmd(${id},'resume')" ${run.status==="completed"?"disabled":""}>▶ ${run.status==="created"?"Start":"Resume"}</button>`}
+        <button class="danger" onclick="runCmd(${id},'stop')" ${["completed","stopped"].includes(run.status)?"disabled":""}>■ Stop</button>
+        <div class="field"><label>concurrency</label>
+          <input type="number" min="1" max="16" value="${run.concurrency}" style="width:70px"
+            onchange="patchConc(${id}, this.value)"></div>
+      </div>
+    </div>
+    <div class="statgrid" style="margin-top:12px">
+      <div class="stat"><b>${tasksPassed} / ${summary.tasks.length}</b><span>tasks passed (pass@${run.attempts})</span></div>
+      <div class="stat"><b>${(100*tasksPassed/Math.max(1,summary.tasks.length)).toFixed(1)}%</b><span>score</span></div>
+      <div class="stat"><b>${done} / ${total}</b><span>attempts finished</span></div>
+      <div class="stat"><b>${counts.running||0}</b><span>in flight</span></div>
+      <div class="stat"><b>${fmtTok(summary.tokens.prompt)} / ${fmtTok(summary.tokens.completion)}</b><span>tokens in / out</span></div>
+    </div>
+    <div class="progressbar">
+      <div style="background:var(--green);width:${100*(counts.passed||0)/Math.max(1,total)}%"></div>
+      <div style="background:var(--red);width:${100*(counts.failed||0)/Math.max(1,total)}%"></div>
+      <div style="background:var(--orange);width:${100*(counts.error||0)/Math.max(1,total)}%"></div>
+      <div style="background:var(--accent);width:${100*(counts.running||0)/Math.max(1,total)}%"></div>
+    </div>
+    ${isActive?`<div class="muted">Pause lets in-flight attempts finish, then frees your GPU. Resume picks up exactly where it left off.</div>`:""}`;
+
+  // group attempts by task
+  const byTask = {};
+  attempts.forEach(a => (byTask[a.task] = byTask[a.task] || []).push(a));
+  const onlyFail = $("#flt-fail") && $("#flt-fail").checked;
+  const rows = Object.keys(byTask).sort().map(task => {
+    const list = byTask[task].sort((a,b)=>a.idx-b.idx);
+    if (onlyFail && list.some(a=>a.status==="passed")) return "";
+    const cells = list.map(a =>
+      `<a class="cell ${a.status}" href="#/attempt/${a.id}"
+          title="attempt ${a.idx+1}: ${a.status}${a.detail? " — "+esc(a.detail).slice(0,120):""}"></a>`).join("");
+    const durations = list.filter(a=>a.finished_at&&a.started_at)
+                          .map(a=>a.finished_at-a.started_at);
+    const avg = durations.length? fmtDur(durations.reduce((x,y)=>x+y,0)/durations.length) : "–";
+    return `<tr><td class="tname" title="${esc(task)}">${esc(task)}</td>
+      <td>${cells}</td><td class="mono muted">${avg}</td></tr>`;
+  }).join("");
+  $("#run-grid").innerHTML =
+    `<table class="taskgrid"><tr><th>Task</th><th>Attempts</th><th>avg time</th></tr>${rows}</table>`;
+}
+window.runCmd = async (id, cmd) => { try { await post(`/api/runs/${id}/${cmd}`); scheduleRefresh(100); } catch(e){ alert(e.message);} };
+window.patchConc = async (id, v) => { try { await api(`/api/runs/${id}`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body: JSON.stringify({concurrency:+v})}); } catch(e){ alert(e.message);} };
+
+// ---------- attempt detail -------------------------------------------------
+async function viewAttempt(id) {
+  currentView = { name:"attempt", id,
+    refresh: () => renderAttempt(id),
+    onEvent: d => { if (d.attempt_id===id) scheduleRefresh(); } };
+  app.innerHTML = `<div id="att">loading…</div>`;
+  renderAttempt(id);
+}
+async function renderAttempt(id) {
+  if (!currentView || currentView.name!=="attempt" || currentView.id!==id) return;
+  let data;
+  try { data = await api(`/api/attempts/${id}`); } catch(e) { app.innerHTML=`<div class="panel">${esc(e.message)}</div>`; return; }
+  const {attempt:a, task, steps} = data;
+  const dur = a.finished_at && a.started_at ? fmtDur(a.finished_at-a.started_at) : "–";
+  const openStates = {};   // preserve open/closed on re-render
+  document.querySelectorAll(".step").forEach((el,i)=> openStates[i]=el.classList.contains("open"));
+  $("#att").innerHTML = `
+  <div class="panel">
+    <div class="row" style="justify-content:space-between">
+      <div>
+        <h2 style="margin-bottom:2px"><a href="#/run/${a.run_id}">← run ${a.run_id}</a> ·
+          <span class="mono">${esc(a.task)}</span> · attempt ${a.idx+1}
+          <span class="badge ${a.status}">${a.status}</span></h2>
+        <div class="muted">${esc(task.description||"")}</div>
+        <div>${(task.tags||[]).map(t=>`<span class="tagchip">${esc(t)}</span>`).join("")}</div>
+      </div>
+      <div class="row">
+        <span class="muted mono">${dur} · ${fmtTok(a.prompt_tokens)}/${fmtTok(a.completion_tokens)} tok</span>
+        <button onclick="retryAttempt(${a.id}, ${a.run_id})" ${a.status==="running"?"disabled":""}>↻ Retry</button>
+      </div>
+    </div>
+    ${a.detail?`<pre style="color:var(--orange)">${esc(a.detail)}</pre>`:""}
+  </div>
+  <div class="panel"><h2>Pipeline steps (${steps.length})</h2>
+    ${steps.length? "" : `<div class="muted">No steps recorded yet.</div>`}
+    ${steps.map((s,i)=>`
+      <div class="step ${openStates[i]?"open":""}">
+        <div class="head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="kind ${esc(s.kind)}">${esc(s.kind)}</span>
+          <b class="mono">${esc(s.node)}</b>
+          ${s.ok===1?`<span class="ok">✓</span>`:s.ok===0?`<span class="bad">✗</span>`:""}
+          <span class="muted" style="margin-left:auto">${s.duration_ms?(s.duration_ms/1000).toFixed(1)+"s · ":""}
+            ${esc((s.output_text||"").slice(0,110))}</span>
+        </div>
+        <div class="body">
+          ${s.input_text?`<div class="muted">input</div><pre>${esc(s.input_text)}</pre>`:""}
+          <div class="muted">output</div><pre>${esc(s.output_text)}</pre>
+          ${s.meta && s.meta!=="{}"?`<div class="muted">meta</div><pre>${esc(s.meta)}</pre>`:""}
+        </div>
+      </div>`).join("")}
+  </div>`;
+}
+window.retryAttempt = async (id, runId) => {
+  try { await post(`/api/attempts/${id}/retry`); await post(`/api/runs/${runId}/resume`); scheduleRefresh(100); }
+  catch(e){ alert(e.message); }
+};
+
+// ---------- tasks browser ---------------------------------------------------
+async function viewTasks() {
+  currentView = { name:"tasks", refresh: null, onEvent: null };
+  const tasks = await api("/api/tasks");
+  app.innerHTML = `<div class="panel"><h2>Tasks (${tasks.length})</h2>
+    <input id="tf" placeholder="filter…" style="margin-bottom:10px;width:300px">
+    <table id="tt"><tr><th>Name</th><th>Tags</th><th>Description</th><th></th></tr>
+    ${tasks.map(t=>`<tr data-k="${esc(t.name.toLowerCase())} ${esc(t.tags.join(" "))}">
+      <td class="mono">${esc(t.name)}</td>
+      <td>${t.tags.map(x=>`<span class="tagchip">${esc(x)}</span>`).join("")}</td>
+      <td class="muted">${esc(t.description)}</td>
+      <td>${t.needs_sandbox?"🐳":""}${t.needs_vision?"👁":""}</td></tr>`).join("")}
+    </table></div>`;
+  $("#tf").oninput = e => {
+    const q = e.target.value.toLowerCase();
+    document.querySelectorAll("#tt tr[data-k]").forEach(tr =>
+      tr.style.display = tr.dataset.k.includes(q) ? "" : "none");
+  };
+}
+
+// ---------- compare -----------------------------------------------------------
+async function viewCompare() {
+  currentView = { name:"compare", refresh: renderCompare,
+    onEvent: d => { if (d.type==="attempt") scheduleRefresh(1500); } };
+  const runs = await api("/api/runs");
+  const sel = (location.hash.split("?ids=")[1]||"").split(",").filter(Boolean).map(Number);
+  app.innerHTML = `<div class="panel"><h2>Compare runs</h2>
+    <div class="row">${runs.map(r=>`
+      <label><input type="checkbox" class="cmp-run" value="${r.id}" ${sel.includes(r.id)?"checked":""}>
+        <span class="mono">#${r.id}</span> ${esc(r.name)} <span class="badge ${r.status}">${r.status}</span></label>`).join("")}
+    </div></div>
+    <div id="cmp-out"></div>`;
+  document.querySelectorAll(".cmp-run").forEach(cb => cb.onchange = () => {
+    const ids = [...document.querySelectorAll(".cmp-run:checked")].map(c=>c.value);
+    location.hash = `#/compare?ids=${ids.join(",")}`;
+  });
+  renderCompare();
+}
+async function renderCompare() {
+  if (!currentView || currentView.name!=="compare") return;
+  const ids = [...document.querySelectorAll(".cmp-run:checked")].map(c=>c.value);
+  const out = $("#cmp-out"); if (!out) return;
+  if (ids.length < 1) { out.innerHTML = `<div class="panel muted">Select runs above to compare. Scores update live while runs execute.</div>`; return; }
+  const data = await api(`/api/compare?runs=${ids.join(",")}`);
+  const runs = data.runs;
+  // overall scores
+  const totals = runs.map(r => {
+    const tasks = Object.values(data.tasks).map(t=>t[r.id]).filter(Boolean);
+    const passed = tasks.filter(t=>t.passed>0).length;
+    const done = tasks.filter(t=>t.done>=t.total).length;
+    return {passed, done, total: tasks.length};
+  });
+  let onlyDiff = $("#cmp-diff") ? $("#cmp-diff").checked : false;
+  const taskNames = Object.keys(data.tasks).sort();
+  out.innerHTML = `<div class="panel">
+    <div class="statgrid">${runs.map((r,i)=>`
+      <div class="stat"><b>${totals[i].passed} / ${totals[i].total}</b>
+        <span>#${r.id} ${esc(r.model)} (${(100*totals[i].passed/Math.max(1,totals[i].total)).toFixed(1)}%${totals[i].done<totals[i].total?", partial":""})</span></div>`).join("")}
+    </div>
+    <label class="muted"><input type="checkbox" id="cmp-diff" ${onlyDiff?"checked":""}> only tasks where results differ</label>
+    <table class="cmp"><tr><th>Task</th>${runs.map(r=>`<th style="text-align:center">#${r.id} ${esc(r.model)}<br>
+      <span class="muted" style="text-transform:none">pass@${r.attempts}</span></th>`).join("")}</tr>
+    ${taskNames.map(name => {
+      const cells = runs.map(r => data.tasks[name][r.id]);
+      const results = cells.map(c => c ? (c.passed>0 ? 1 : (c.done>=c.total ? 0 : -1)) : -1);
+      const differ = new Set(results.filter(x=>x>=0)).size > 1;
+      if (onlyDiff && !differ) return "";
+      return `<tr><td class="tname mono" style="font-size:12.5px">${esc(name)}</td>` +
+        cells.map((c,i)=>{
+          if (!c) return `<td class="num muted">–</td>`;
+          const cls = c.passed>0 ? (differ?"win":"") : (c.done>=c.total ? (differ?"lose":"") : "");
+          const txt = c.done<c.total && c.passed===0 ? `${c.passed}/${c.done}…` : `${c.passed}/${c.total}`;
+          return `<td class="num ${cls}">${c.passed>0?"✓":c.done>=c.total?"✗":"⋯"} ${txt}</td>`;
+        }).join("") + `</tr>`;
+    }).join("")}
+    </table></div>`;
+  $("#cmp-diff").onchange = renderCompare;
+}
+
+// ---------- boot ----------------------------------------------------------
+connectSSE();
+route();
+</script>
+</body>
+</html>
