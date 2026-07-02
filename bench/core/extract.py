@@ -437,6 +437,7 @@ def extract_final_answer(text: str) -> str:
     if not candidate:
         return ""
     first_line = candidate.splitlines()[0].strip()
-    first_line = _unwrap_markdown_inline(first_line)
-    first_line = re.sub(r"^[>*\-\s]+", "", first_line)
+    # Drop a single leading list/quote marker ("- ", "* ", "+ ", "> ") but not
+    # a "**bold**" opener, so bulleted-and-bold answers still unwrap cleanly.
+    first_line = re.sub(r"^\s*[>\-+*]\s+", "", first_line)
     return _unwrap_markdown_inline(first_line).strip()

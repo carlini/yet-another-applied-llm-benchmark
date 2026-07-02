@@ -8,6 +8,7 @@ name is used for display.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import logging
 import pkgutil
@@ -16,6 +17,18 @@ from dataclasses import dataclass, field
 from .core.nodes import Node, requires_sandbox, requires_vision
 
 log = logging.getLogger(__name__)
+
+
+def _fingerprint_source(path: str | None) -> str:
+    """Content hash of a task's source file. Used to detect when a task's
+    definition changed so a run can re-run only what's new or modified."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ""
 
 
 @dataclass
@@ -28,6 +41,7 @@ class TaskDef:
     tags: list[str] = field(default_factory=list)
     needs_sandbox: bool = False
     needs_vision: bool = False
+    fingerprint: str = ""     # hash of source file; changes when the task is edited
 
     @property
     def display_name(self) -> str:
@@ -41,6 +55,7 @@ class TaskDef:
             "tags": self.tags,
             "needs_sandbox": self.needs_sandbox,
             "needs_vision": self.needs_vision,
+            "fingerprint": self.fingerprint,
         }
 
 
@@ -76,6 +91,7 @@ class Registry:
                 continue
             desc = getattr(module, "DESCRIPTION", "")
             tags = list(getattr(module, "TAGS", []))
+            fingerprint = _fingerprint_source(getattr(module, "__file__", None))
             for attr, pipeline in tests:
                 name = f"{info.name}.{attr}"
                 self.tasks[name] = TaskDef(
@@ -83,6 +99,7 @@ class Registry:
                     description=desc, tags=tags,
                     needs_sandbox=requires_sandbox(pipeline),
                     needs_vision=requires_vision(pipeline),
+                    fingerprint=fingerprint,
                 )
         log.info("Registry: %d tasks from %s (%d module errors)",
                  len(self.tasks), self.package, len(self.errors))

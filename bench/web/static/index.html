@@ -188,6 +188,12 @@ async function viewHome() {
         <input id="nr-attempts" type="number" min="1" max="10" value="${STATE?STATE.defaults.attempts:1}" style="width:80px"></div>
       <div class="field"><label>Concurrency</label>
         <input id="nr-conc" type="number" min="1" max="16" value="${STATE?STATE.defaults.concurrency:4}" style="width:80px"></div>
+      <div class="field"><label>Thinking mode</label>
+        <select id="nr-think" title="vLLM enable_thinking (Qwen3)">
+          <option value="">model default</option>
+          <option value="on">thinking on</option>
+          <option value="off">no-think</option>
+        </select></div>
       <div class="field"><label>Filter by tags (optional)</label>
         <select id="nr-tags" multiple size="1" style="min-width:150px">
           ${tags.map(t=>`<option>${esc(t)}</option>`).join("")}</select></div>
@@ -205,12 +211,14 @@ async function viewHome() {
   <div class="panel"><h2>Runs</h2><div id="runs">loading…</div></div>`;
   $("#nr-go").onclick = async () => {
     const tagsSel = [...$("#nr-tags").selectedOptions].map(o=>o.value);
+    const thinkVal = $("#nr-think").value;
+    const thinking = thinkVal === "" ? null : (thinkVal === "on");
     const btn = $("#nr-go"); btn.disabled = true;
     try {
       const r = await post("/api/runs", {
         model: $("#nr-model").value, name: $("#nr-name").value,
         attempts: +$("#nr-attempts").value, concurrency: +$("#nr-conc").value,
-        tags: tagsSel.length ? tagsSel : null });
+        thinking, tags: tagsSel.length ? tagsSel : null });
       location.hash = `#/run/${r.run_id}`;
     } catch(e) { alert(e.message); btn.disabled = false; }
   };
@@ -294,13 +302,15 @@ async function renderRun(id) {
       <div>
         <h2 style="margin-bottom:2px">${esc(run.name)} <span class="badge ${run.status}">${run.status}</span></h2>
         <span class="muted mono">model: ${esc(run.model)} · judge: ${esc(run.eval_model||"same")} ·
-          ${run.attempts} attempt(s)/task</span>
+          ${run.attempts} attempt(s)/task${(()=>{ try { const t=JSON.parse(run.config).thinking; return t==null?"":" · "+(t?"thinking":"no-think"); } catch(e){ return ""; } })()}</span>
       </div>
       <div class="row">
         ${run.status==="running"||run.status==="pausing" ?
           `<button onclick="runCmd(${id},'pause')">⏸ Pause</button>` :
           `<button class="primary" onclick="runCmd(${id},'resume')" ${run.status==="completed"?"disabled":""}>▶ ${run.status==="created"?"Start":"Resume"}</button>`}
         <button class="danger" onclick="runCmd(${id},'stop')" ${["completed","stopped"].includes(run.status)?"disabled":""}>■ Stop</button>
+        <button onclick="syncRun(${id})" ${isActive?"disabled":""}
+          title="Reload tasks and queue only new or edited ones (unchanged results are kept)">⟳ Sync tasks</button>
         <div class="field"><label>concurrency</label>
           <input type="number" min="1" max="16" value="${run.concurrency}" style="width:70px"
             onchange="patchConc(${id}, this.value)"></div>
@@ -341,6 +351,22 @@ async function renderRun(id) {
     `<table class="taskgrid"><tr><th>Task</th><th>Attempts</th><th>avg time</th></tr>${rows}</table>`;
 }
 window.runCmd = async (id, cmd) => { try { await post(`/api/runs/${id}/${cmd}`); scheduleRefresh(100); } catch(e){ alert(e.message);} };
+window.syncRun = async (id) => {
+  try {
+    const r = await post(`/api/runs/${id}/sync`);
+    const parts = [];
+    if (r.added.length)   parts.push(`${r.added.length} new`);
+    if (r.changed.length) parts.push(`${r.changed.length} changed`);
+    if (r.removed.length) parts.push(`${r.removed.length} removed`);
+    if (!parts.length) { alert("Nothing to sync — all tasks are up to date."); return; }
+    const toRun = r.added.length + r.changed.length;
+    const msg = `Synced: ${parts.join(", ")} (${r.unchanged} unchanged, left as-is).` +
+      (toRun ? `\n\nQueue and run the ${toRun} new/changed task(s) now?` : "");
+    if (toRun && confirm(msg)) { await post(`/api/runs/${id}/resume`); }
+    else if (!toRun) { alert(msg); }
+    scheduleRefresh(100);
+  } catch(e){ alert(e.message); }
+};
 window.patchConc = async (id, v) => { try { await api(`/api/runs/${id}`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body: JSON.stringify({concurrency:+v})}); } catch(e){ alert(e.message);} };
 
 // ---------- attempt detail -------------------------------------------------

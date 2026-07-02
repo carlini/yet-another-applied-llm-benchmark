@@ -37,6 +37,13 @@ start a run with model `dummy` in the UI.
 - **Compare** — select any runs on the Compare page for a task-by-task matrix
   (updates live while runs execute; "only tasks where results differ" filter).
 - **Retry** — re-run any single attempt from its detail page.
+- **Sync tasks** — after you add or edit task files, hit **⟳ Sync tasks** on a
+  run: it fingerprints each task's source and queues *only* the new and changed
+  ones (completed unchanged tasks keep their results), dropping tasks you
+  deleted. Then Resume runs just the delta — no full re-run.
+- **Thinking / no-think mode** — pick "thinking on" or "no-think" when starting
+  a run (sends vLLM's `chat_template_kwargs.enable_thinking` for Qwen3-style
+  models). Run the same tasks both ways and compare to see if reasoning helps.
 
 ## CLI
 

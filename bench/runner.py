@@ -12,6 +12,7 @@ Life of a run:
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -31,6 +32,25 @@ log = logging.getLogger(__name__)
 
 MAX_WORKERS = 32
 STEP_PREVIEW = 600
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge override into a copy of base (dicts merge, scalars
+    replace). Needed so a thinking-mode toggle sets
+    extra_body.chat_template_kwargs.enable_thinking without wiping sibling keys."""
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _thinking_override(thinking: bool) -> dict:
+    """vLLM Qwen3-style toggle: pass chat_template_kwargs.enable_thinking via
+    extra_body. Harmless for models that ignore it."""
+    return {"extra_body": {"chat_template_kwargs": {"enable_thinking": bool(thinking)}}}
 
 
 class RunControl:
@@ -65,18 +85,26 @@ class Runner:
     def create_run(self, name: str, model: str, attempts: int, concurrency: int,
                    task_names: list[str] | None, tags: list[str] | None,
                    eval_model: str | None = None,
-                   hparams_override: dict | None = None) -> int:
+                   hparams_override: dict | None = None,
+                   thinking: bool | None = None) -> int:
         tasks = self.registry.select(names=task_names, tags=tags)
         if not tasks:
             raise ValueError("No tasks match the given filter")
         eval_model = eval_model or self.config.defaults.eval_model
+        override = dict(hparams_override or {})
+        if thinking is not None:
+            override = _deep_merge(override, _thinking_override(thinking))
+        auto_name = name or f"{model} · {time.strftime('%Y-%m-%d %H:%M')}"
+        if not name and thinking is not None:
+            auto_name += " · " + ("thinking" if thinking else "no-think")
         run_id = self.store.create_run(
-            name=name or f"{model} · {time.strftime('%Y-%m-%d %H:%M')}",
+            name=auto_name,
             model=model, eval_model=eval_model,
             attempts=max(1, attempts), concurrency=max(1, concurrency),
             config={"tags": tags or [], "tasks": task_names or [],
-                    "hparams_override": hparams_override or {}},
-            tasks=[t.name for t in tasks])
+                    "hparams_override": override, "thinking": thinking},
+            tasks=[t.name for t in tasks],
+            fingerprints={t.name: t.fingerprint for t in tasks})
         self.bus.publish("run", {"run_id": run_id, "status": "created"})
         return run_id
 
@@ -160,6 +188,60 @@ class Runner:
                                      "idx": attempt["idx"],
                                      "status": "queued"})
 
+    def sync_run(self, run_id: int) -> dict:
+        """Reconcile a run against the current task set: add attempts for new
+        tasks, requeue tasks whose source changed, drop tasks that no longer
+        exist. Completed unchanged tasks are left untouched. Does not start the
+        run — the caller resumes when ready.
+
+        Returns {"added": [...], "changed": [...], "removed": [...],
+                 "unchanged": N}.
+        """
+        run = self.store.get_run(run_id)
+        if not run:
+            raise ValueError(f"run {run_id} not found")
+        if run["status"] in ("running", "pausing"):
+            raise ValueError("pause the run before syncing tasks")
+
+        cfg = {}
+        try:
+            cfg = json.loads(run["config"]) or {}
+        except Exception:
+            pass
+        target = self.registry.select(names=cfg.get("tasks") or None,
+                                      tags=cfg.get("tags") or None)
+        target_by_name = {t.name: t for t in target}
+        stored = self.store.run_task_fingerprints(run_id)
+
+        added, changed, unchanged = [], [], 0
+        for name, task in target_by_name.items():
+            if name not in stored:
+                self.store.add_task_attempts(run_id, name, run["attempts"], task.fingerprint)
+                added.append(name)
+            elif stored[name] == "":
+                # legacy attempt with no recorded fingerprint (pre-sync run):
+                # stamp it without re-running, so future edits are detected.
+                self.store.stamp_task_fingerprint(run_id, name, task.fingerprint)
+                unchanged += 1
+            elif stored[name] != task.fingerprint:
+                self.store.reset_task_attempts(run_id, name, task.fingerprint)
+                changed.append(name)
+            else:
+                unchanged += 1
+
+        # tasks in the run that are no longer part of the current selection: drop
+        removed = [name for name in stored if name not in target_by_name]
+        for name in removed:
+            self.store.delete_task_attempts(run_id, name)
+
+        if (added or changed or removed) and run["status"] in ("completed", "stopped"):
+            # re-open so the user can Resume
+            self._set_run_status(run_id, "paused")
+        self.bus.publish("run", {"run_id": run_id, "synced": {
+            "added": len(added), "changed": len(changed), "removed": len(removed)}})
+        return {"added": added, "changed": changed, "removed": removed,
+                "unchanged": unchanged}
+
     def active_state(self, run_id: int) -> dict:
         ctl = self._controls.get(run_id)
         return {
@@ -242,8 +324,7 @@ class Runner:
         cfg = self.config
         override = {}
         try:
-            import json as _json
-            override = (_json.loads(run["config"]) or {}).get("hparams_override") or {}
+            override = (json.loads(run["config"]) or {}).get("hparams_override") or {}
         except Exception:
             pass
 
@@ -257,7 +338,7 @@ class Runner:
                 else:
                     raise ValueError(f"model '{name}' not found in config.yaml")
             if override:
-                spec = {**spec, "hparams": {**(spec.get("hparams") or {}), **override}}
+                spec = {**spec, "hparams": _deep_merge(spec.get("hparams") or {}, override)}
             return build_model(spec, cfg.system_prompt)
 
         ctl.models["main"] = make(run["model"])

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     detail      TEXT,                        -- error message / skip reason
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',     -- task source hash when this attempt ran
     started_at  REAL,
     finished_at REAL,
     UNIQUE(run_id, task, idx)
@@ -82,6 +83,13 @@ class Store:
         self._local = threading.local()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            self._migrate(c)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Additive migrations for DBs created by older versions."""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)")}
+        if "fingerprint" not in cols:
+            conn.execute("ALTER TABLE attempts ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -100,8 +108,9 @@ class Store:
 
     def create_run(self, name: str, model: str, eval_model: str | None,
                    attempts: int, concurrency: int, config: dict,
-                   tasks: list[str]) -> int:
+                   tasks: list[str], fingerprints: dict | None = None) -> int:
         now = time.time()
+        fingerprints = fingerprints or {}
         conn = self._conn()
         with conn:
             cur = conn.execute(
@@ -110,9 +119,10 @@ class Store:
                 (name, model, eval_model, "created", attempts, concurrency,
                  json.dumps(config), now, now))
             run_id = cur.lastrowid
-            rows = [(run_id, task, i) for task in tasks for i in range(attempts)]
+            rows = [(run_id, task, i, fingerprints.get(task, ""))
+                    for task in tasks for i in range(attempts)]
             conn.executemany(
-                "INSERT INTO attempts(run_id, task, idx) VALUES(?,?,?)", rows)
+                "INSERT INTO attempts(run_id, task, idx, fingerprint) VALUES(?,?,?,?)", rows)
         return run_id
 
     def get_run(self, run_id: int) -> dict | None:
@@ -143,6 +153,46 @@ class Store:
     def delete_run(self, run_id: int) -> None:
         with self._conn() as conn:
             conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    # ------------------------------------------------------------------
+    # task sync (re-run only new/changed tasks in an existing run)
+    # ------------------------------------------------------------------
+
+    def run_task_fingerprints(self, run_id: int) -> dict[str, str]:
+        """Current stored fingerprint per task in the run (one row per task)."""
+        rows = self._conn().execute(
+            "SELECT task, fingerprint FROM attempts WHERE run_id=? GROUP BY task",
+            (run_id,)).fetchall()
+        return {r["task"]: r["fingerprint"] for r in rows}
+
+    def add_task_attempts(self, run_id: int, task: str, count: int, fingerprint: str) -> None:
+        with self._conn() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO attempts(run_id, task, idx, fingerprint) VALUES(?,?,?,?)",
+                [(run_id, task, i, fingerprint) for i in range(count)])
+
+    def reset_task_attempts(self, run_id: int, task: str, fingerprint: str) -> None:
+        """Requeue every attempt of a task (clearing steps) and stamp the new
+        fingerprint — used when the task's source changed."""
+        with self._conn() as conn:
+            conn.execute(
+                "DELETE FROM steps WHERE attempt_id IN"
+                " (SELECT id FROM attempts WHERE run_id=? AND task=?)", (run_id, task))
+            conn.execute(
+                "UPDATE attempts SET status='queued', detail=NULL, prompt_tokens=0,"
+                " completion_tokens=0, started_at=NULL, finished_at=NULL, fingerprint=?"
+                " WHERE run_id=? AND task=?", (fingerprint, run_id, task))
+
+    def delete_task_attempts(self, run_id: int, task: str) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM attempts WHERE run_id=? AND task=?", (run_id, task))
+
+    def stamp_task_fingerprint(self, run_id: int, task: str, fingerprint: str) -> None:
+        """Record a fingerprint on a task's attempts without touching results
+        (used to backfill legacy runs on their first sync)."""
+        with self._conn() as conn:
+            conn.execute("UPDATE attempts SET fingerprint=? WHERE run_id=? AND task=?",
+                         (fingerprint, run_id, task))
 
     # ------------------------------------------------------------------
     # attempts

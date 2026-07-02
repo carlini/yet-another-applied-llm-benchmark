@@ -30,6 +30,7 @@ class NewRun(BaseModel):
     tags: list[str] | None = None
     eval_model: str | None = None
     hparams: dict | None = None
+    thinking: bool | None = None   # None = model default, True/False = force vLLM enable_thinking
     autostart: bool = True
 
 
@@ -116,7 +117,7 @@ def create_app(config_path: str | None = None, base_dir: str | None = None) -> F
                 name=body.name, model=body.model, attempts=body.attempts,
                 concurrency=body.concurrency, task_names=body.tasks,
                 tags=body.tags, eval_model=body.eval_model,
-                hparams_override=body.hparams)
+                hparams_override=body.hparams, thinking=body.thinking)
         except ValueError as e:
             raise HTTPException(400, str(e))
         if body.autostart:
@@ -163,6 +164,16 @@ def create_app(config_path: str | None = None, base_dir: str | None = None) -> F
         if body.concurrency is not None:
             runner.set_concurrency(run_id, body.concurrency)
         return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/sync")
+    def sync_run(run_id: int):
+        """Reconcile the run against the current task set (reload registry first
+        so freshly-edited/added task files are picked up)."""
+        registry.load()
+        try:
+            return runner.sync_run(run_id)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.delete("/api/runs/{run_id}")
     def delete_run(run_id: int):
