@@ -447,6 +447,10 @@ async function viewTasks() {
 }
 
 // ---------- compare -----------------------------------------------------------
+const fmtMs = ms => ms == null ? "–" : ms >= 1000 ? (ms/1000).toFixed(1)+"s" : ms+"ms";
+const fmtRatio = (b, a) => (a == null || a === 0 || b == null) ? "–" : (b/a).toFixed(1)+"×";
+const thinkLabel = t => t === true ? "ON" : t === false ? "OFF" : "default";
+
 async function viewCompare() {
   currentView = { name:"compare", refresh: renderCompare,
     onEvent: d => { if (d.type==="attempt") scheduleRefresh(1500); } };
@@ -470,7 +474,9 @@ async function renderCompare() {
   const out = $("#cmp-out"); if (!out) return;
   if (ids.length < 1) { out.innerHTML = `<div class="panel muted">Select runs above to compare. Scores update live while runs execute.</div>`; return; }
   const data = await api(`/api/compare?runs=${ids.join(",")}`);
-  const runs = data.runs;
+  // Stable ascending-by-id order: leftmost column = smaller id = baseline A,
+  // so the 2-run ratio reads B/A (e.g. think ÷ no-think = "4.5×"), not inverted.
+  const runs = data.runs.slice().sort((a,b)=>a.id-b.id);
   // overall scores
   const totals = runs.map(r => {
     const tasks = Object.values(data.tasks).map(t=>t[r.id]).filter(Boolean);
@@ -479,30 +485,147 @@ async function renderCompare() {
     return {passed, done, total: tasks.length};
   });
   let onlyDiff = $("#cmp-diff") ? $("#cmp-diff").checked : false;
+  let showTiming = $("#cmp-timing") ? $("#cmp-timing").checked : true;
   const taskNames = Object.keys(data.tasks).sort();
+
+  // concurrency mismatch check (only relevant when timing is on)
+  const concValues = runs.map(r => r.concurrency).filter(v => v != null);
+  const concMismatch = showTiming && concValues.length > 1 && new Set(concValues).size > 1;
+
+  // diff banner computation
+  let bannerParts = [];
+  const models = [...new Set(runs.map(r => r.model).filter(Boolean))];
+  const thinkVals = [...new Set(runs.map(r => r.thinking))];
+  const evalModels = [...new Set(runs.map(r => r.eval_model).filter(Boolean))];
+  const concVals = [...new Set(runs.map(r => r.concurrency).filter(v => v != null))];
+  if (models.length > 1) bannerParts.push(models.map(m => esc(m)).join(" vs "));
+  else if (models.length === 1) bannerParts.push(esc(models[0]));
+  if (thinkVals.length > 1) bannerParts.push("thinking " + runs.map(r => thinkLabel(r.thinking)).join(" vs "));
+  else if (thinkVals.length === 1 && thinkVals[0] !== null) bannerParts.push(thinkVals[0] ? "thinking ON" : "no-think");
+  if (evalModels.length > 1) bannerParts.push("judge " + evalModels.map(m => esc(m)).join(" vs "));
+  if (concVals.length > 1) bannerParts.push("conc " + concVals.join(" vs "));
+  const bannerText = bannerParts.length ? "Comparing: " + bannerParts.join(" — ") : "Comparing runs";
+  const concNote = concMismatch ? " &nbsp;·&nbsp; <span style=\"color:var(--yellow)\">timing hidden — concurrency differs; compare tokens &amp; pass rate</span>" : "";
+
+  // stat cards: timing extension
+  const statCardsHtml = runs.map((r, i) => {
+    let timingExtra = "";
+    if (showTiming && r.timing && !concMismatch) {
+      const g = r.timing.gen;
+      const tt = r.timing.total;
+      timingExtra = `<span>gen ${fmtMs(g && g.median_ms)} (n=${g ? g.n : 0})</span>
+        <span>total ${fmtMs(tt && tt.median_ms)} (n=${tt ? tt.n : 0})</span>`;
+    }
+    let tokExtra = "";
+    if (showTiming && r.tokens) {
+      tokExtra = `<span>tok ${r.tokens.completion_median != null ? r.tokens.completion_median : "–"} out</span>`;
+    }
+    return `<div class="stat"><b>${totals[i].passed} / ${totals[i].total}</b>
+      <span>#${r.id} ${esc(r.model)} (${(100*totals[i].passed/Math.max(1,totals[i].total)).toFixed(1)}%${totals[i].done<totals[i].total?", partial":""})</span>
+      ${timingExtra}${tokExtra}</div>`;
+  }).join("");
+
+  // 2-run ratio/summary (only when exactly 2 runs)
+  const twoRun = runs.length === 2;
+  const runA = twoRun ? runs[0] : null;
+  const runB = twoRun ? runs[1] : null;
+
+  // task rows
+  const taskRowsHtml = taskNames.map(name => {
+    const cells = runs.map(r => data.tasks[name][r.id]);
+    const results = cells.map(c => c ? (c.passed>0 ? 1 : (c.done>=c.total ? 0 : -1)) : -1);
+    const differ = new Set(results.filter(x=>x>=0)).size > 1;
+    if (onlyDiff && !differ) return "";
+
+    const passCells = cells.map((c, i) => {
+      if (!c) return `<td class="num muted">–</td>`;
+      const cls = c.passed>0 ? (differ?"win":"") : (c.done>=c.total ? (differ?"lose":"") : "");
+      const txt = c.done<c.total && c.passed===0 ? `${c.passed}/${c.done}…` : `${c.passed}/${c.total}`;
+      let timingLine = "";
+      if (showTiming && !concMismatch && c.timing && c.timing.gen) {
+        const genStr = fmtMs(c.timing.gen.median_ms);
+        const totStr = fmtMs(c.timing.total && c.timing.total.median_ms);
+        timingLine = `<br><span class="muted" style="font-size:11px" title="total ${totStr} n=${c.timing.gen.n}">${genStr}</span>`;
+      }
+      return `<td class="num ${cls}">${c.passed>0?"✓":c.done>=c.total?"✗":"⋯"} ${txt}${timingLine}</td>`;
+    });
+
+    let ratioCells = "";
+    if (showTiming && twoRun) {
+      const cA = data.tasks[name][runA.id];
+      const cB = data.tasks[name][runB.id];
+      const passRateA = cA && cA.total > 0 ? cA.passed / cA.total : null;
+      const passRateB = cB && cB.total > 0 ? cB.passed / cB.total : null;
+      const ppDelta = (passRateA != null && passRateB != null)
+        ? ((passRateB - passRateA) * 100).toFixed(0)
+        : null;
+      const ppStr = ppDelta != null ? (ppDelta >= 0 ? "+" : "") + ppDelta + "pp" : "–";
+      const ppCls = ppDelta != null && Number(ppDelta) > 0 ? "win" : ppDelta != null && Number(ppDelta) < 0 ? "lose" : "";
+
+      let genRatioStr = "–";
+      if (!concMismatch && cA && cB && cA.timing && cA.timing.gen && cB.timing && cB.timing.gen) {
+        genRatioStr = fmtRatio(cB.timing.gen.median_ms, cA.timing.gen.median_ms);
+      }
+      let tokRatioStr = "–";
+      if (cA && cB && cA.timing && cB.timing && cA.timing.completion_median != null && cB.timing.completion_median != null) {
+        tokRatioStr = fmtRatio(cB.timing.completion_median, cA.timing.completion_median);
+      }
+      ratioCells = `<td class="num">${genRatioStr}</td><td class="num">${tokRatioStr}</td><td class="num ${ppCls}">${ppStr}</td>`;
+    }
+
+    return `<tr><td class="tname mono" style="font-size:12.5px">${esc(name)}</td>${passCells.join("")}${ratioCells}</tr>`;
+  }).join("");
+
+  // summary row for 2-run case
+  let summaryRowHtml = "";
+  if (showTiming && twoRun) {
+    const overallGenRatio = !concMismatch && runA.timing && runB.timing
+      ? fmtRatio(runB.timing.gen && runB.timing.gen.median_ms, runA.timing && runA.timing.gen && runA.timing.gen.median_ms)
+      : "–";
+    const overallTokRatio = (runA.tokens && runB.tokens)
+      ? fmtRatio(runB.tokens.completion_median, runA.tokens.completion_median)
+      : "–";
+    // overall pass-rate delta across all tasks
+    let sumPassA = 0, sumPassB = 0, sumTotal = 0;
+    taskNames.forEach(name => {
+      const cA = data.tasks[name][runA.id];
+      const cB = data.tasks[name][runB.id];
+      if (cA && cB) { sumPassA += cA.passed; sumPassB += cB.passed; sumTotal += cA.total; }
+    });
+    const overallPpDelta = sumTotal > 0
+      ? (((sumPassB - sumPassA) / sumTotal) * 100).toFixed(0)
+      : null;
+    const overallPpStr = overallPpDelta != null ? (Number(overallPpDelta) >= 0 ? "+" : "") + overallPpDelta + "pp" : "–";
+    const overallPpCls = overallPpDelta != null && Number(overallPpDelta) > 0 ? "win" : overallPpDelta != null && Number(overallPpDelta) < 0 ? "lose" : "";
+    summaryRowHtml = `<tr style="border-top:2px solid var(--border);font-weight:600">
+      <td class="tname mono" style="font-size:12.5px;color:var(--dim)">SUMMARY</td>
+      ${runs.map(() => `<td></td>`).join("")}
+      <td class="num">${overallGenRatio}</td>
+      <td class="num">${overallTokRatio}</td>
+      <td class="num ${overallPpCls}">${overallPpStr}</td>
+    </tr>`;
+  }
+
+  // ratio column headers (2-run + timing on)
+  const ratioHeadersHtml = showTiming && twoRun
+    ? `<th style="text-align:center">gen ratio<br><span class="muted" style="text-transform:none">B/A</span></th>
+       <th style="text-align:center">tok ratio<br><span class="muted" style="text-transform:none">B/A</span></th>
+       <th style="text-align:center">pass Δ<br><span class="muted" style="text-transform:none">pp</span></th>`
+    : "";
+
   out.innerHTML = `<div class="panel">
-    <div class="statgrid">${runs.map((r,i)=>`
-      <div class="stat"><b>${totals[i].passed} / ${totals[i].total}</b>
-        <span>#${r.id} ${esc(r.model)} (${(100*totals[i].passed/Math.max(1,totals[i].total)).toFixed(1)}%${totals[i].done<totals[i].total?", partial":""})</span></div>`).join("")}
+    ${showTiming ? `<div class="muted" style="margin-bottom:8px;font-size:13px">${bannerText}${concNote}</div>` : ""}
+    <div class="statgrid">${statCardsHtml}</div>
+    <div class="row" style="margin-bottom:8px">
+      <label class="muted"><input type="checkbox" id="cmp-diff" ${onlyDiff?"checked":""}> only tasks where results differ</label>
+      <label class="muted"><input type="checkbox" id="cmp-timing" ${showTiming?"checked":""}> show timing</label>
     </div>
-    <label class="muted"><input type="checkbox" id="cmp-diff" ${onlyDiff?"checked":""}> only tasks where results differ</label>
     <table class="cmp"><tr><th>Task</th>${runs.map(r=>`<th style="text-align:center">#${r.id} ${esc(r.model)}<br>
-      <span class="muted" style="text-transform:none">pass@${r.attempts}</span></th>`).join("")}</tr>
-    ${taskNames.map(name => {
-      const cells = runs.map(r => data.tasks[name][r.id]);
-      const results = cells.map(c => c ? (c.passed>0 ? 1 : (c.done>=c.total ? 0 : -1)) : -1);
-      const differ = new Set(results.filter(x=>x>=0)).size > 1;
-      if (onlyDiff && !differ) return "";
-      return `<tr><td class="tname mono" style="font-size:12.5px">${esc(name)}</td>` +
-        cells.map((c,i)=>{
-          if (!c) return `<td class="num muted">–</td>`;
-          const cls = c.passed>0 ? (differ?"win":"") : (c.done>=c.total ? (differ?"lose":"") : "");
-          const txt = c.done<c.total && c.passed===0 ? `${c.passed}/${c.done}…` : `${c.passed}/${c.total}`;
-          return `<td class="num ${cls}">${c.passed>0?"✓":c.done>=c.total?"✗":"⋯"} ${txt}</td>`;
-        }).join("") + `</tr>`;
-    }).join("")}
+      <span class="muted" style="text-transform:none">pass@${r.attempts}</span></th>`).join("")}${ratioHeadersHtml}</tr>
+    ${taskRowsHtml}${summaryRowHtml}
     </table></div>`;
   $("#cmp-diff").onchange = renderCompare;
+  $("#cmp-timing").onchange = renderCompare;
 }
 
 // ---------- boot ----------------------------------------------------------

@@ -8,6 +8,7 @@ be inspected while it is still going.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -294,8 +295,30 @@ class Store:
             "tokens": {"prompt": tokens["p"], "completion": tokens["c"]},
         }
 
+    @staticmethod
+    def _percentile(values: list, p: float):
+        """Nearest-rank percentile over ascending-sorted values (None if empty)."""
+        if not values:
+            return None
+        xs = sorted(values)
+        rank = math.ceil(p / 100 * len(xs)) - 1
+        rank = max(0, min(rank, len(xs) - 1))
+        return xs[rank]
+
+    @staticmethod
+    def _stats(values: list[int]) -> dict:
+        """{n, median_ms, p90_ms} over per-attempt values (nearest-rank)."""
+        return {"n": len(values),
+                "median_ms": Store._percentile(values, 50),
+                "p90_ms": Store._percentile(values, 90)}
+
     def compare(self, run_ids: list[int]) -> dict:
-        """Cross-run comparison keyed by task."""
+        """Cross-run comparison keyed by task, with additive timing analytics.
+
+        Existing keys (passed/done/total/errors, runs[] id/name/model/status/
+        attempts) keep their exact meaning; timing/token fields are additive.
+        See specs/timing-analytics.md. Read-only.
+        """
         conn = self._conn()
         runs = {}
         table: dict[str, dict[int, dict]] = {}
@@ -303,8 +326,16 @@ class Store:
             run = self.get_run(rid)
             if not run:
                 continue
-            runs[rid] = {"id": rid, "name": run["name"], "model": run["model"],
-                         "status": run["status"], "attempts": run["attempts"]}
+            try:
+                thinking = json.loads(run["config"]).get("thinking")
+            except (ValueError, TypeError, AttributeError):
+                thinking = None
+            runs[rid] = {
+                "id": rid, "name": run["name"], "model": run["model"],
+                "status": run["status"], "attempts": run["attempts"],
+                "thinking": thinking, "eval_model": run["eval_model"],
+                "concurrency": run["concurrency"],
+            }
             for row in conn.execute(
                     "SELECT task, SUM(status='passed') AS passed,"
                     " SUM(status IN ('passed','failed','error')) AS done,"
@@ -314,5 +345,71 @@ class Store:
                 table.setdefault(row["task"], {})[rid] = {
                     "passed": row["passed"], "done": row["done"],
                     "total": row["total"], "errors": row["errors"],
+                }
+
+            # One grouped pass per run over INCLUDED attempts (avoid N+1):
+            # status IN ('passed','failed') AND started_at IS NOT NULL.
+            per_task: dict[str, dict[str, list]] = {}
+            run_gen: list[int] = []
+            run_total: list[int] = []
+            run_judge: list[int] = []
+            run_sandbox: list[int] = []
+            run_prompt: list[int] = []
+            run_completion: list[int] = []
+            prompt_total = 0
+            completion_total = 0
+            for a in conn.execute(
+                    "SELECT a.task, a.started_at, a.finished_at,"
+                    " a.prompt_tokens, a.completion_tokens,"
+                    " COALESCE(SUM(CASE WHEN s.kind='llm' AND s.node='LLM[test]'"
+                    "                   THEN s.duration_ms END),0) AS gen_ms,"
+                    " COALESCE(SUM(CASE WHEN s.node IN ('LLM[eval]','LLM[vision]')"
+                    "                   THEN s.duration_ms END),0) AS judge_ms,"
+                    " COALESCE(SUM(CASE WHEN s.kind='run'"
+                    "                   THEN s.duration_ms END),0) AS sandbox_ms"
+                    " FROM attempts a LEFT JOIN steps s ON s.attempt_id=a.id"
+                    " WHERE a.run_id=? AND a.status IN ('passed','failed')"
+                    " AND a.started_at IS NOT NULL"
+                    " GROUP BY a.id", (rid,)):
+                gen_ms = a["gen_ms"]
+                total_ms = round((a["finished_at"] - a["started_at"]) * 1000)
+                bucket = per_task.setdefault(
+                    a["task"], {"gen": [], "total": [], "completion": []})
+                run_total.append(total_ms)
+                run_judge.append(a["judge_ms"])
+                run_sandbox.append(a["sandbox_ms"])
+                run_prompt.append(a["prompt_tokens"])
+                run_completion.append(a["completion_tokens"])
+                prompt_total += a["prompt_tokens"]
+                completion_total += a["completion_tokens"]
+                bucket["total"].append(total_ms)
+                bucket["completion"].append(a["completion_tokens"])
+                # gen aggregate excludes zero-generation attempts.
+                if gen_ms > 0:
+                    run_gen.append(gen_ms)
+                    bucket["gen"].append(gen_ms)
+
+            runs[rid]["timing"] = {
+                "gen": self._stats(run_gen),
+                "total": self._stats(run_total),
+                "judge_median_ms": self._percentile(run_judge, 50),
+                "sandbox_median_ms": self._percentile(run_sandbox, 50),
+            }
+            runs[rid]["tokens"] = {
+                "prompt_median": self._percentile(run_prompt, 50),
+                "completion_median": self._percentile(run_completion, 50),
+                "prompt_total": prompt_total,
+                "completion_total": completion_total,
+            }
+            for task, cell in table.items():
+                if rid not in cell:
+                    continue
+                b = per_task.get(task, {"gen": [], "total": [], "completion": []})
+                # Nest under "timing" so the timing-total stat never collides
+                # with the existing integer attempt-count "total" key.
+                cell[rid]["timing"] = {
+                    "gen": self._stats(b["gen"]),
+                    "total": self._stats(b["total"]),
+                    "completion_median": self._percentile(b["completion"], 50),
                 }
         return {"runs": list(runs.values()), "tasks": table}
