@@ -793,6 +793,13 @@ def check():
             "READ\nCALL dbl\nCALL dbl\nPRINT\nHALT\ndbl:\nDUP\nADD\nRET\n", "7\n"))
         cases.append(("PUSH 3\nPUSH 5\nLT\nPRINT\nPUSH 5\nPUSH 5\nEQ\nPRINT\n"
                       "PUSH 9\nPUSH 2\nGT\nPRINT\nHALT\n", ""))
+        # extra opcode / edge coverage that the templates above miss, so an
+        # implementation that omits NOT/OVER or mishandles BADSTR / an undefined
+        # JNZ target cannot pass the hidden suite (expected is the reference).
+        cases.append(("PUSH 0\nNOT\nPRINT\nPUSH 5\nNOT\nPRINT\nHALT\n", ""))
+        cases.append(("PUSH 3\nPUSH 7\nOVER\nPRINT\nPRINT\nPRINT\nHALT\n", ""))
+        cases.append(("PUSHS " + Q + "abc\nPRINT\nHALT\n", ""))
+        cases.append(("PUSH 1\nJNZ nowhere\nHALT\n", ""))
 
         while len(cases) < 40:
             vals = [rng.randint(-100000, 100000) for _ in range(3)]

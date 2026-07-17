@@ -51,7 +51,7 @@ def _gen(seed):
         t = types[rng.randrange(4)]
         target_txn = txns[rng.randrange(n_txn)]["id"]
         new_amt = rng.randint(1, 100_000)
-        target_amend = "A%03d" % rng.randrange(j) if j > 0 else "A000"
+        target_amend = "A%03d" % rng.randrange(j) if j > 0 else "NONE"
         amends.append({"aid": aid, "ts": ats, "seq": j, "type": t,
                        "txn": target_txn, "new_amt": new_amt,
                        "target_amend": target_amend})
@@ -127,7 +127,7 @@ supersessions are resolved). Read policy.md carefully — the supersession
 resolution order is subtle and a wrong order changes the answer.
 
 ## Your deliverable
-Write ./answer... no — write ./balances.json: a JSON object mapping each
+Write ./balances.json: a JSON object mapping each
 account that has at least one non-voided posting to an object mapping each
 currency that appears for that account (after amendments) to its exact final
 integer balance. Rules:
@@ -181,7 +181,7 @@ def setup():
             t = types[rng.randrange(4)]
             target_txn = txns[rng.randrange(n_txn)]["id"]
             new_amt = rng.randint(1, 100_000)
-            target_amend = "A%03d" % rng.randrange(j) if j > 0 else "A000"
+            target_amend = "A%03d" % rng.randrange(j) if j > 0 else "NONE"
             amends.append({"aid": aid, "ts": ats, "seq": j, "type": t,
                            "txn": target_txn, "new_amt": new_amt,
                            "target_amend": target_amend})
@@ -266,7 +266,7 @@ def check():
             t = types[rng.randrange(4)]
             target_txn = txns[rng.randrange(n_txn)]["id"]
             new_amt = rng.randint(1, 100_000)
-            target_amend = "A%03d" % rng.randrange(j) if j > 0 else "A000"
+            target_amend = "A%03d" % rng.randrange(j) if j > 0 else "NONE"
             amends.append({"aid": aid, "ts": ats, "seq": j, "type": t,
                            "txn": target_txn, "new_amt": new_amt,
                            "target_amend": target_amend})

@@ -1,7 +1,7 @@
 """agentx_policy_triage — layered support-ticket routing over a big corpus.
 
 The workspace holds 150 individual JSON support tickets (~130 KB of free-text
-symptom prose) plus a ~10 KB POLICY.md that fully specifies a layered routing
+symptom prose) plus a ~3 KB POLICY.md that fully specifies a layered routing
 function: an ordered precedence of rules, a keyword table where multi-match
 resolves by table order, and exception clauses that override the base rules in a
 defined order. The agent must apply the WHOLE policy uniformly to every ticket
