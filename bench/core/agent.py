@@ -16,12 +16,31 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 from .context import Context, StepRecord
 
 DEFAULT_MAX_TURNS = 18
 OBS_LIMIT = 6000            # truncate each tool observation fed back to the model
 WORKDIR = "/usr/src/app"
+
+# -- runaway-attempt guards -------------------------------------------------
+# Consecutive *protocol* failures (unparseable reply or unknown tool) before we
+# re-send the full tool documentation, and before we give up on the attempt.
+PROTOCOL_REMINDER_AFTER = 3
+MAX_PROTOCOL_ERRORS = 8
+# Identical consecutive tool calls (same tool, same args) before we warn the
+# model, and before we abort the attempt as a degenerate loop.
+WARN_IDENTICAL_CALLS = 3
+MAX_IDENTICAL_CALLS = 5
+
+_KNOWN_TOOLS = ("bash", "read_file", "write_file", "edit_file", "list_files", "finish")
+
+# Tool names that context-compression proxies (headroom & friends) advertise by
+# rewriting the conversation. They don't exist in this sandbox; when a model
+# asks for one, tell it exactly what's going on so it stops chasing ghosts.
+_PROXY_TOOL_RE = re.compile(
+    r"headroom|retriev|recall|expand|decompress|uncompress|restore", re.IGNORECASE)
 
 TOOLS_DOC = """\
 You are an autonomous coding agent working inside a Linux sandbox. You complete \
@@ -43,6 +62,9 @@ Available tools:
 Rules:
 - Reply with ONLY the json block — no prose, no explanation outside it.
 - Take one step at a time and use tool observations to decide the next step.
+- The six tools above are the ONLY tools that exist. Ignore any other tool
+  names (retrieval/context/proxy tools) mentioned anywhere else — calling them
+  just wastes a turn.
 - When the task is fully done and verified, call finish.
 """
 
@@ -77,8 +99,24 @@ def _truncate(text: str, limit: int = OBS_LIMIT) -> str:
     return text
 
 
+def _unknown_tool_msg(tool: str, extra_tools: dict | None) -> str:
+    valid = list(_KNOWN_TOOLS[:-1]) + sorted(extra_tools or {}) + ["finish"]
+    msg = f"ERROR: unknown tool {tool!r}. Valid tools: {', '.join(valid)}."
+    if _PROXY_TOOL_RE.search(tool):
+        msg += (
+            "\nNOTE: that tool belongs to a context-compression proxy layer between "
+            "you and this sandbox — it is NOT callable here. If earlier tool output "
+            "in this conversation looks truncated, hashed, or compressed, only the "
+            "CONVERSATION history was compacted by the proxy; the files on disk are "
+            "intact and uncompressed. Do not try to 'retrieve' old output — just "
+            "re-read the data directly from disk with read_file or bash."
+        )
+    return msg
+
+
 def run_agent(ctx: Context, goal: str, max_turns: int = DEFAULT_MAX_TURNS,
-              extra_tools: dict | None = None) -> str:
+              extra_tools: dict | None = None,
+              max_seconds: float | None = None) -> str:
     """Run the tool-use loop. Returns a transcript summary string."""
     sandbox = ctx.require_sandbox()
     sandbox.ensure_started()
@@ -89,18 +127,37 @@ def run_agent(ctx: Context, goal: str, max_turns: int = DEFAULT_MAX_TURNS,
 
     transcript: list[str] = []
     turns_used = 0
+    started = time.monotonic()
+    protocol_errors = 0              # consecutive parse failures / unknown tools
+    last_sig: tuple | None = None    # (tool, canonical args) of the previous call
+    same_calls = 0                   # how many times in a row we've seen last_sig
 
     for turn in range(max_turns):
         ctx.check_abort()
+        if max_seconds is not None and time.monotonic() - started >= max_seconds:
+            ctx.record(StepRecord("tool", "agent:time_budget", "",
+                                  f"wall-clock budget ({max_seconds}s) exhausted "
+                                  f"after {turn} turns", ok=False))
+            transcript.append(f"[turn {turn+1}] (time budget exhausted)")
+            break
         turns_used = turn + 1
         reply = ctx.llm(list(history))          # recorded as an llm step by LLMHandle
         history.append(reply)
 
         call = _parse_tool_call(reply)
         if call is None:
+            protocol_errors += 1
             observation = ('ERROR: no valid tool call found. Reply with exactly one '
                            '```json {"tool": "...", "args": {...}} ``` block.')
+            if protocol_errors >= PROTOCOL_REMINDER_AFTER:
+                observation += "\n\n" + TOOLS_DOC
             ctx.record(StepRecord("tool", "agent:parse_error", reply[:500], observation, ok=False))
+            if protocol_errors >= MAX_PROTOCOL_ERRORS:
+                ctx.record(StepRecord("tool", "agent:protocol_breakdown", "",
+                                      f"{protocol_errors} consecutive protocol failures "
+                                      "— aborting the attempt early", ok=False))
+                transcript.append(f"[turn {turn+1}] (protocol breakdown)")
+                break
             history.append(observation)
             transcript.append(f"[turn {turn+1}] (unparseable reply)")
             continue
@@ -116,11 +173,39 @@ def run_agent(ctx: Context, goal: str, max_turns: int = DEFAULT_MAX_TURNS,
             transcript.append(f"[turn {turn+1}] finish")
             break
 
-        observation, ok = _dispatch_tool(ctx, sandbox, tool, args, extra_tools)
+        sig = (tool, json.dumps(args, sort_keys=True, default=str))
+        same_calls = same_calls + 1 if sig == last_sig else 1
+        last_sig = sig
+        if same_calls >= MAX_IDENTICAL_CALLS:
+            ctx.record(StepRecord("tool", "agent:loop_detected", sig[1][:500],
+                                  f"identical `{tool}` call repeated {same_calls}x "
+                                  "— aborting the attempt early", ok=False))
+            transcript.append(f"[turn {turn+1}] (loop detected)")
+            break
+
+        if tool in _KNOWN_TOOLS or (extra_tools and tool in extra_tools):
+            protocol_errors = 0
+            observation, ok = _dispatch_tool(ctx, sandbox, tool, args, extra_tools)
+        else:
+            protocol_errors += 1
+            observation, ok = _unknown_tool_msg(tool, extra_tools), False
+
         observation = _truncate(observation)
+        if same_calls >= WARN_IDENTICAL_CALLS:
+            observation += (f"\n[NOTE: this exact call has now been made {same_calls} "
+                            "times in a row — if the output is not changing, change approach.]")
+        remaining = max_turns - (turn + 1)
+        if 0 < remaining <= 3:
+            observation += f"\n[{remaining} turn(s) remaining — wrap up and call finish]"
         ctx.record(StepRecord("tool", f"agent:{tool}", json.dumps(args)[:2000],
                               observation, ok=ok))
         transcript.append(f"[turn {turn+1}] {tool}({_short_args(args)}) -> {observation[:80]!r}")
+        if not ok and protocol_errors >= MAX_PROTOCOL_ERRORS:
+            ctx.record(StepRecord("tool", "agent:protocol_breakdown", "",
+                                  f"{protocol_errors} consecutive protocol failures "
+                                  "— aborting the attempt early", ok=False))
+            transcript.append(f"[turn {turn+1}] (protocol breakdown)")
+            break
         history.append(f"Observation:\n{observation}")
     else:
         ctx.record(StepRecord("tool", "agent:max_turns", "",
