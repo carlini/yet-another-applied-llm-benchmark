@@ -11,6 +11,7 @@ import ast
 import json
 import re
 import unicodedata
+from typing import Iterator
 
 # ---------------------------------------------------------------------------
 # Thinking-token stripping
@@ -46,6 +47,177 @@ def strip_thinking(text: str) -> str:
     if m and "</" + m.group(1).lower() + ">" not in out.lower():
         out = out[m.end():]
     return out
+
+
+# ---------------------------------------------------------------------------
+# Streaming thinking classifier (stateful, used by LLMHandle.chat_stream)
+# ---------------------------------------------------------------------------
+
+# Same variants as _THINK_TAG_RE, but split into open/close for streaming use.
+_THINK_OPEN_RES = [
+    re.compile(r"<(think|thinking|seed:think|reasoning)>", re.IGNORECASE),
+]
+_THINK_CLOSE_RES = [
+    re.compile(r"</(think|thinking|seed:think|reasoning)>", re.IGNORECASE),
+]
+_THINK_OPEN_PREFIXES = ["<think", "<thinking", "<seed:think", "<reasoning"]
+_THINK_CLOSE_PREFIXES = ["</think", "</thinking", "</seed:think", "</reasoning"]
+
+
+class ThinkingClassifier:
+    """Stateful classifier that routes streaming chunks to thinking or answer.
+
+    Two modes, auto-detected:
+      - **field**: chunk carries `reasoning_content` separately from `content`
+        (DeepSeek-R1, Qwen3 via vLLM). Activate as soon as any chunk has a
+        non-empty `reasoning_content`. Both fields may emit on the same chunk.
+      - **tag**: chunk carries a single `content` stream that embeds
+        `<think>...</think>` (or `<thinking>`, `<reasoning>`, `<seed:think>`).
+        A stateful parser tracks open/close across chunk boundaries and
+        buffers partial tags so they are not emitted as answer text.
+
+    Non-thinking models (no `reasoning_content` field and no think tags) emit
+    every chunk as answer — R5.
+
+    Call `.finalize()` after the last chunk to flush buffered state and mark
+    `incomplete = True` when the stream ends inside an unclosed think tag.
+    """
+
+    def __init__(self):
+        self._mode: str | None = None  # "field" | "tag"
+        self._has_seen_reasoning = False
+        self._in_think = False  # tag-mode: currently inside <think>...</think>
+        self._buffer = ""  # tag-mode: pending text waiting for a tag boundary
+        self.incomplete = False  # set by finalize() if stream ends mid-think
+
+    def feed(self, chunk) -> Iterator[tuple[str, str]]:
+        """Yield zero or more (kind, text) tuples for the given chunk.
+
+        `kind` is "thinking" or "answer". A single chunk may yield multiple
+        tuples when tag-mode content crosses one or more tag boundaries.
+        """
+        rc = getattr(chunk, "reasoning_content", "") or ""
+        cc = getattr(chunk, "content", "") or ""
+
+        if rc:
+            self._has_seen_reasoning = True
+            # Lock to field mode going forward — even if we were treating
+            # earlier content as tag-mode answer, the upstream API has now
+            # told us reasoning is a separate field.
+            if self._mode != "field":
+                # Flush any pending tag-mode buffer as answer before switching.
+                if self._mode == "tag" and self._buffer:
+                    yield ("answer", self._buffer)
+                    self._buffer = ""
+                self._mode = "field"
+
+        # First-content-seen mode detection.
+        if self._mode is None and (rc or cc):
+            self._mode = "field" if self._has_seen_reasoning else "tag"
+
+        if self._mode == "field":
+            if rc:
+                yield ("thinking", rc)
+            if cc:
+                yield ("answer", cc)
+            return
+
+        if self._mode == "tag":
+            yield from self._parse_tag_mode(cc)
+            return
+
+        # mode is None and chunk is empty — nothing to emit.
+
+    def finalize(self) -> Iterator[tuple[str, str]]:
+        """Flush remaining buffer at end-of-stream. Sets `incomplete=True`
+        if the stream ends inside an unclosed think tag."""
+        if self._mode == "tag":
+            if self._in_think:
+                # Stream ended inside a think tag — mark incomplete regardless
+                # of whether any buffered text remains.
+                self.incomplete = True
+                if self._buffer:
+                    yield ("thinking", self._buffer)
+            elif self._buffer:
+                yield ("answer", self._buffer)
+            self._buffer = ""
+
+    # -- tag-mode internals ----------------------------------------------
+
+    def _parse_tag_mode(self, text: str) -> Iterator[tuple[str, str]]:
+        self._buffer += text
+        while self._buffer:
+            if self._in_think:
+                m = self._next_close(self._buffer)
+                if m:
+                    body, rest = m
+                    if body:
+                        yield ("thinking", body)
+                    self._buffer = rest
+                    self._in_think = False
+                    continue
+                # No close tag found — yield all but a possible partial close.
+                partial = self._suffix_partial_len(_THINK_CLOSE_PREFIXES)
+                if partial:
+                    yieldable = self._buffer[:-partial]
+                    if yieldable:
+                        yield ("thinking", yieldable)
+                    self._buffer = self._buffer[-partial:]
+                    return
+                yield ("thinking", self._buffer)
+                self._buffer = ""
+                return
+            else:
+                m = self._next_open(self._buffer)
+                if m:
+                    body, rest = m
+                    if body:
+                        yield ("answer", body)
+                    self._buffer = rest
+                    self._in_think = True
+                    continue
+                partial = self._suffix_partial_len(_THINK_OPEN_PREFIXES)
+                if partial:
+                    yieldable = self._buffer[:-partial]
+                    if yieldable:
+                        yield ("answer", yieldable)
+                    self._buffer = self._buffer[-partial:]
+                    return
+                yield ("answer", self._buffer)
+                self._buffer = ""
+                return
+
+    @staticmethod
+    def _next_open(buf: str) -> tuple[str, str] | None:
+        """If buf starts with (or contains) an open tag, return
+        (text_before_tag, text_after_tag)."""
+        for rx in _THINK_OPEN_RES:
+            m = rx.search(buf)
+            if m:
+                return buf[:m.start()], buf[m.end():]
+        return None
+
+    @staticmethod
+    def _next_close(buf: str) -> tuple[str, str] | None:
+        """If buf contains a close tag, return (text_before_close, text_after)."""
+        for rx in _THINK_CLOSE_RES:
+            m = rx.search(buf)
+            if m:
+                return buf[:m.start()], buf[m.end():]
+        return None
+
+    def _suffix_partial_len(self, prefixes: list[str]) -> int:
+        """Length of the suffix of self._buffer that could be the start of a
+        tag in `prefixes`. E.g. if buffer ends with "</thin", return 6 because
+        "</think>" / "</thinking>" both start with that prefix."""
+        lower = self._buffer.lower()
+        best = 0
+        for prefix in prefixes:
+            for i in range(len(prefix), 0, -1):
+                if lower.endswith(prefix[:i]):
+                    best = max(best, i)
+                    break
+        return best
 
 
 # ---------------------------------------------------------------------------
