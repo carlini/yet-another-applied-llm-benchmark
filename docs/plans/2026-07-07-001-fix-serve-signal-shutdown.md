@@ -1,7 +1,9 @@
 ---
 title: Fix serve-mode shutdown ignoring SIGINT/Ctrl+C during LLM backoff
 date: 2026-07-07
-status: draft
+status: implemented
+implemented_date: 2026-07-20
+implemented_commit: 87715ca
 depth: standard
 origin: in-session diagnostic (ce-debug root-cause analysis, 2026-07-02 session log)
 approach_altitude: true
