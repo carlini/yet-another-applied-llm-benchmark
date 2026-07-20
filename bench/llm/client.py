@@ -88,9 +88,17 @@ class LLMStreamChunk:
     `reasoning_content` and `content` separately. APIs that emit a single
     content stream fill only `content`; thinking tokens there are detected
     downstream by the ThinkingClassifier (see bench/core/extract.py).
+
+    `prompt_tokens` / `completion_tokens` are optional — populated by models
+    that surface usage mid-stream (e.g. DummyModel emits them on the final
+    chunk for test accounting; production chat_stream can populate them via
+    OpenAI's `stream_options.include_usage`). Defaults to 0; callers SHOULD
+    treat 0 as "no usage reported this chunk" and accumulate non-zero values.
     """
     reasoning_content: str = ""
     content: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
 @dataclass

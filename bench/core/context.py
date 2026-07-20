@@ -13,8 +13,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .extract import strip_thinking
+from .extract import ThinkingClassifier, strip_thinking
 from .sandbox import Sandbox
+from .streaming import ACCUMULATOR
 
 PYTHON_ENV = "python3"
 
@@ -55,22 +56,107 @@ class LLMHandle:
     def __call__(self, conversation, json=False, add_image=None, max_tokens=None) -> str:
         self.ctx.check_abort()
         start = time.time()
+        node = f"LLM[{self.role}]"
+        input_text = _conv_text(conversation)
+
+        has_stream = callable(getattr(self.model, "chat_stream", None))
+        if not has_stream:
+            return self._call_sync(conversation, json, add_image,
+                                   max_tokens, input_text, node, start)
+
+        # -- streaming path --------------------------------------------------
+        # Pre-insert a running row (ok=NULL) and register on the accumulator
+        # so the polling endpoint can serve live thinking. step_id is None
+        # when no on_step_start is wired (e.g. in framework_tests); the
+        # streaming code still runs, thinking just isn't observable live.
+        step_id = self.ctx.open_step("llm", node, input_text)
+        acc = getattr(self.ctx, "_accumulator", None) or ACCUMULATOR
+        classifier = ThinkingClassifier()
+        if step_id is not None:
+            acc.register(step_id)
+
+        reasoning_parts: list[str] = []
+        answer_parts: list[str] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+
+        def _drain(kind, text):
+            if not text:
+                return
+            if kind == "thinking":
+                reasoning_parts.append(text)
+                if step_id is not None:
+                    acc.append(step_id, "thinking", text)
+            else:
+                answer_parts.append(text)
+                if step_id is not None:
+                    acc.append(step_id, "answer", text)
+
+        try:
+            for chunk in self.model.chat_stream(
+                    conversation, json_mode=json, image=add_image,
+                    max_tokens=max_tokens,
+                    abort_event=self.ctx.abort_event):
+                if chunk.prompt_tokens:
+                    prompt_tokens = chunk.prompt_tokens
+                if chunk.completion_tokens:
+                    completion_tokens = chunk.completion_tokens
+                for kind, text in classifier.feed(chunk):
+                    _drain(kind, text)
+            for kind, text in classifier.finalize():
+                _drain(kind, text)
+        except Exception as e:
+            thinking = "".join(reasoning_parts)
+            partial_attr = getattr(e, "partial", None)
+            output_text = (partial_attr if partial_attr is not None
+                           else "".join(answer_parts)) or f"ERROR: {e}"
+            self.ctx.record(StepRecord(
+                kind="llm", node=node, input_text=input_text,
+                output_text=output_text, ok=False,
+                meta={"thinking": thinking, "partial": True,
+                      "error": f"{type(e).__name__}: {e}",
+                      "prompt_tokens": prompt_tokens,
+                      "completion_tokens": completion_tokens},
+                duration_ms=int((time.time() - start) * 1000),
+            ), step_id=step_id)
+            if step_id is not None:
+                acc.release(step_id)
+            raise
+
+        text = "".join(answer_parts)
+        thinking = "".join(reasoning_parts)
+        if step_id is not None:
+            acc.release(step_id)
+        self.ctx.add_usage(prompt_tokens, completion_tokens)
+        self.ctx.record(StepRecord(
+            kind="llm", node=node, input_text=input_text,
+            output_text=text, ok=True,
+            meta={"prompt_tokens": prompt_tokens,
+                  "completion_tokens": completion_tokens,
+                  "model": getattr(self.model, "model_id", "unknown"),
+                  "thinking": thinking},
+            duration_ms=int((time.time() - start) * 1000),
+        ), step_id=step_id)
+        return text
+
+    def _call_sync(self, conversation, json, add_image, max_tokens,
+                   input_text, node, start) -> str:
+        """Pre-existing synchronous path — used when the model has no
+        chat_stream method. Preserves the exact pre-U4 behavior."""
         try:
             result = self.model.chat(conversation, json_mode=json,
                                      image=add_image, max_tokens=max_tokens,
                                      abort_event=self.ctx.abort_event)
         except Exception as e:
             self.ctx.record(StepRecord(
-                kind="llm", node=f"LLM[{self.role}]",
-                input_text=_conv_text(conversation),
+                kind="llm", node=node, input_text=input_text,
                 output_text=f"ERROR: {e}", ok=False,
                 duration_ms=int((time.time() - start) * 1000),
             ))
             raise
         self.ctx.add_usage(result.prompt_tokens, result.completion_tokens)
         self.ctx.record(StepRecord(
-            kind="llm", node=f"LLM[{self.role}]",
-            input_text=_conv_text(conversation),
+            kind="llm", node=node, input_text=input_text,
             output_text=result.text,
             meta={"prompt_tokens": result.prompt_tokens,
                   "completion_tokens": result.completion_tokens,
