@@ -259,6 +259,36 @@ class Store:
                  json.dumps(meta or {}), duration_ms, time.time()))
             return cur.lastrowid
 
+    def update_step(self, step_id: int, **fields) -> int:
+        """Update a step row by id. Accepts ok, output_text, meta,
+        duration_ms — same coercion as add_step. Other keys are ignored.
+        Returns rows affected (0 if step_id not found).
+
+        Used by the runner to finalize a pre-inserted running row
+        (ok=NULL) into a terminal state (ok=True/False) with the
+        accumulated thinking persisted in meta.
+        """
+        allowed = {"ok", "output_text", "meta", "duration_ms"}
+        updates = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "ok":
+                v = None if v is None else int(bool(v))
+            elif k == "meta":
+                v = json.dumps(v or {})
+            elif k == "output_text":
+                v = _clip(v)
+            updates[k] = v
+        if not updates:
+            return 0
+        set_clause = ", ".join(f"{k}=?" for k in updates)
+        params = list(updates.values()) + [step_id]
+        with self._conn() as conn:
+            cur = conn.execute(
+                f"UPDATE steps SET {set_clause} WHERE id=?", params)
+            return cur.rowcount
+
     def attempt_steps(self, attempt_id: int) -> list[dict]:
         rows = self._conn().execute(
             "SELECT * FROM steps WHERE attempt_id=? ORDER BY idx, id",

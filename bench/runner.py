@@ -402,11 +402,34 @@ class Runner:
 
         step_counter = {"i": 0}
 
-        def on_step(step):
+        def on_step_start(kind, node, input_text):
+            """Pre-insert a 'running' step row (ok=NULL) so the UI can show
+            in-flight work — including live thinking — before the step
+            completes. Returns the new step id; the matching on_step call
+            finalizes the row via Store.update_step."""
             step_counter["i"] += 1
-            self.store.add_step(attempt_id, step_counter["i"], step.kind, step.node,
-                                step.ok, step.input_text, step.output_text,
-                                step.meta, step.duration_ms)
+            step_id = self.store.add_step(attempt_id, step_counter["i"], kind,
+                                          node, None, input_text, "", {}, 0)
+            self.bus.publish("step", {
+                "run_id": run_id, "attempt_id": attempt_id,
+                "task": attempt["task"], "idx": step_counter["i"],
+                "kind": kind, "node": node, "ok": None,
+                "preview": "",
+            })
+            return step_id
+
+        def on_step(step, step_id=None):
+            if step_id is not None:
+                # Finalize the pre-inserted running row in place.
+                self.store.update_step(step_id, ok=step.ok,
+                                       output_text=step.output_text,
+                                       meta=step.meta, duration_ms=step.duration_ms)
+            else:
+                # Legacy path (no on_step_start wired): insert the completed row.
+                step_id = self.store.add_step(attempt_id, step_counter["i"],
+                                              step.kind, step.node, step.ok,
+                                              step.input_text, step.output_text,
+                                              step.meta, step.duration_ms)
             self.bus.publish("step", {
                 "run_id": run_id, "attempt_id": attempt_id,
                 "task": attempt["task"], "idx": step_counter["i"],
@@ -422,7 +445,8 @@ class Runner:
 
         ctx = Context(model=ctl.models["main"], eval_model=ctl.models["eval"],
                       vision_model=ctl.models.get("vision"), sandbox=sandbox,
-                      on_step=on_step, abort_event=ctl.abort_event)
+                      on_step=on_step, on_step_start=on_step_start,
+                      abort_event=ctl.abort_event)
         try:
             passed, _last = run_pipeline(task.pipeline, ctx)
             status = "passed" if passed else "failed"
