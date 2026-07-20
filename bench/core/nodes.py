@@ -637,16 +637,18 @@ class AgentRun(Node):
     or `BashRun` + SubstringEvaluator).
     """
 
-    def __init__(self, max_turns=None, extra_tools=None, goal=None):
+    def __init__(self, max_turns=None, extra_tools=None, goal=None, max_seconds=None):
         from .agent import DEFAULT_MAX_TURNS
         self.max_turns = max_turns or DEFAULT_MAX_TURNS
         self.extra_tools = extra_tools
         self.goal = goal   # optional: pin the goal instead of using the piped value
+        self.max_seconds = max_seconds   # optional wall-clock budget for the loop
 
     def run(self, ctx, value):
         from .agent import run_agent
         goal = self.goal if self.goal is not None else (value if isinstance(value, str) else str(value))
-        summary = run_agent(ctx, goal, max_turns=self.max_turns, extra_tools=self.extra_tools)
+        summary = run_agent(ctx, goal, max_turns=self.max_turns, extra_tools=self.extra_tools,
+                            max_seconds=self.max_seconds)
         yield summary
 
 

@@ -1,13 +1,13 @@
 """agentx_log_forensics — distributed-trace root-cause forensics.
 
-The workspace holds ~250 KB of interleaved logs from six fake services plus a
+The workspace holds ~650 KB of interleaved logs from six fake services plus a
 config-flags JSON. EXACTLY ONE request chain ends in a customer-visible HTTP
 500; its root cause is a config value that only the failing chain reads. The
 agent must join request_ids and span parent/child references ACROSS files,
 distinguish the true 500 from three decoy error chains that RECOVERED on retry
 and from >=30 near-miss request ids, and report six exact fields.
 
-A mid-size (~27B) model skimming a 250KB / ~60k-token corpus drops the chain:
+A mid-size (~27B) model skimming a ~650KB / ~170k-token corpus drops the chain:
 the disambiguating retry-success line and the config read are spread into the
 middle/late of large files, so cat-ing them overflows the 6000-char
 observation limit. A frontier agent greps/joins mechanically and recovers all
@@ -17,14 +17,14 @@ six fields deterministically.
 from bench.dsl import *
 
 DESCRIPTION = ("Agentic long-context: root-cause a distributed HTTP 500 by cross-file joining "
-               "of request_ids and span parent/child refs over a ~250KB six-service log corpus, "
+               "of request_ids and span parent/child refs over a ~650KB six-service log corpus, "
                "distinguishing the true failure from retry-recovered decoys and near-miss ids, "
                "and reading the one config flag the failing chain used. Tests long-context "
                "fidelity, tool-driven search, and multi-hop join under an observation-size limit.")
 
 TAGS = ["agent", "long-context", "reasoning", "debugging", "tool-use"]
 
-CORPUS_TARGET_BYTES = 150_000      # setup reliably produces ~250KB across the logs + config
+CORPUS_TARGET_BYTES = 600_000      # setup deterministically produces ~669KB across the logs + config
 
 
 goal = """\
@@ -74,7 +74,7 @@ Definitions (compute these EXACTLY):
   * config_value must keep the JSON type from flags_2026-07-01.json (do not
     stringify a number/boolean).
 
-## How to work — the corpus is ~250KB / ~8000 lines
+## How to work — the corpus is ~650KB / ~6700 lines
 Each tool observation is TRUNCATED to 6000 characters, so DO NOT cat whole log
 files — they will be cut off and you will miss lines in the middle/late of the
 files. Instead grep/sed and write small scripts, e.g.:

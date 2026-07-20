@@ -2224,7 +2224,7 @@ def check():
 
         # (a) run_tests.py must succeed and print ALL OK.
         r = subprocess.run([sys.executable, "run_tests.py"],
-                           capture_output=True, text=True, cwd=".")
+                           capture_output=True, text=True, cwd=".", timeout=60)
         out = (r.stdout or "") + (r.stderr or "")
         if r.returncode != 0 or "ALL OK" not in out:
             return False
@@ -2253,10 +2253,19 @@ def check():
              "from services.ingest import ingest_all\n"
              "from core.report import value_of\n"
              "print(value_of(ingest_all(%r), 'xray'))\n" % hidden_pairs, exp_single),
+            # (d) DIRECT root-cause probe: call libs.serialization.unwrap itself
+            # on a schema-2 envelope. Passes only if unwrap was fixed to read
+            # env["data"]["v"] per docs/contracts.md. A consumer-side bypass that
+            # leaves unwrap on the old contract raises KeyError('val') here, so
+            # "fixing" the two consumers without fixing the shared root cause
+            # fails this probe.
+            ("import sys; sys.path.insert(0, '.')\n"
+             "from libs.serialization import unwrap\n"
+             "print(unwrap({'schema': 2, 'data': {'v': 777}}))\n", 777),
         ]
         for src, expected in probes:
             pr = subprocess.run([sys.executable, "-c", src],
-                                capture_output=True, text=True, cwd=".")
+                                capture_output=True, text=True, cwd=".", timeout=60)
             if pr.returncode != 0:
                 return False
             try:
@@ -2284,17 +2293,28 @@ def _oracle_solve():
 
 
 def _oracle_perturbed():
-    """A wrong/partial fix: patch only ONE consumer (services.aggregate) to read
-    the envelope directly, leaving core.report (report_total) still broken, so
-    check() stays False."""
+    """A wrong fix that papers over the symptom: bypass unwrap in BOTH consumer
+    files (services.aggregate and core.report) by reading the schema-2 envelope
+    shape directly, while leaving the real root cause libs.serialization.unwrap
+    unfixed. run_tests.py prints ALL OK and the three consumer-routed probes
+    pass, so the ONLY thing that catches this is the direct-unwrap probe (d) —
+    which is exactly what this negative case exists to validate."""
     with open("services/aggregate.py") as f:
         src = f.read()
-    fixed = src.replace('        v = unwrap(store.raw(k))\n',
-                        '        v = store.raw(k)["data"]["v"]\n', 1)
-    fixed = fixed.replace('        acc += unwrap(store.raw(k))\n',
-                          '        acc += store.raw(k)["data"]["v"]\n', 1)
+    src = src.replace('        v = unwrap(store.raw(k))\n',
+                      '        v = store.raw(k)["data"]["v"]\n', 1)
+    src = src.replace('        acc += unwrap(store.raw(k))\n',
+                      '        acc += store.raw(k)["data"]["v"]\n', 1)
     with open("services/aggregate.py", "w") as f:
-        f.write(fixed)
+        f.write(src)
+    with open("core/report.py") as f:
+        src = f.read()
+    src = src.replace('        acc += unwrap(store.raw(k))\n',
+                      '        acc += store.raw(k)["data"]["v"]\n', 1)
+    src = src.replace('    return unwrap(store.raw(key))\n',
+                      '    return store.raw(key)["data"]["v"]\n', 1)
+    with open("core/report.py", "w") as f:
+        f.write(src)
 
 
 TestAgentxMonorepoRegression = (

@@ -1006,7 +1006,7 @@ def check():
         if not os.path.exists("run_tests.py"):
             return False
         r = subprocess.run(["python3", "run_tests.py"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
         out = (r.stdout or "") + (r.stderr or "")
         if r.returncode != 0 or "ALL OK" not in out:
             return False
@@ -1028,7 +1028,7 @@ def check():
             "print(json.dumps(res))\n"
         )
         r2 = subprocess.run(["python3", "-c", probe],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, timeout=60)
         if r2.returncode != 0:
             return False
         try:

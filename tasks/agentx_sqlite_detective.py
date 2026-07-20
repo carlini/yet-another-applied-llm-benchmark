@@ -1,7 +1,7 @@
 """agentx_sqlite_detective — multi-hop analytics over a dirty SQLite warehouse.
 
 The workspace holds a real ~830 KB SQLite database (`warehouse.db`, 8 tables,
-~35k rows) plus a ~6 KB `analysis_brief.md` that poses six analytics questions
+~35k rows) plus a ~4 KB `analysis_brief.md` that poses six analytics questions
 with PRECISE, adversarial business rules: customer deduplication by normalized
 email, soft-deleted products that must be excluded from revenue, an
 `fx_rates` table that must be applied *per order* at the rate effective on the
@@ -25,7 +25,7 @@ DESCRIPTION = ("Agentic long-context SQL: answer six multi-hop analytics questio
 
 TAGS = ["agent", "long-context", "sql", "reasoning", "coding"]
 
-# warehouse.db (~830 KB) + analysis_brief.md (~6 KB) — well above the floor.
+# warehouse.db (~830 KB) + analysis_brief.md (~4 KB) — well above the floor.
 CORPUS_TARGET_BYTES = 150_000
 
 _SEED = 20260706
@@ -516,8 +516,10 @@ def setup():
         "- customers(row_id, canonical_hint, name, email, region_code)\n"
         "    NOTE: the same real customer may appear as MULTIPLE rows whose\n"
         "    `name`/`email` differ only by leading/trailing whitespace and letter\n"
-        "    case. `canonical_hint` is a hint only and is NOT guaranteed to match\n"
-        "    the dedup rule below — dedup by normalized email, not by this column.\n"
+        "    case. `canonical_hint` must NOT be used for the DEDUP rule below —\n"
+        "    dedup by normalized email, not by this column. (This caveat concerns\n"
+        "    customer deduplication ONLY; for JOINING orders to customers,\n"
+        "    orders.customer_id equals canonical_hint and is the correct join key.)\n"
         "- products(product_id, name, category_code, unit_price_cents, currency, is_deleted)\n"
         "    `is_deleted=1` means the product is SOFT-DELETED.\n"
         "- fx_rates(currency, effective_date, rate_usd_micros)\n"

@@ -843,13 +843,15 @@ def check():
 
         # 2) `import bigpkg` must succeed cleanly in a fresh interpreter.
         r = subprocess.run(["python3", "-c", "import bigpkg"],
-                           capture_output=True, text=True, cwd=os.getcwd())
+                           capture_output=True, text=True, cwd=os.getcwd(),
+                           timeout=60)
         if r.returncode != 0:
             return False
 
         # 3) smoke.py must print exactly ALL OK.
         r = subprocess.run(["python3", "smoke.py"],
-                           capture_output=True, text=True, cwd=os.getcwd())
+                           capture_output=True, text=True, cwd=os.getcwd(),
+                           timeout=60)
         if r.returncode != 0 or r.stdout.strip() != "ALL OK":
             return False
 
@@ -930,7 +932,8 @@ def check():
             probe_src += "vals.append(bigpkg.%s(%d))\n" % (name, arg)
         probe_src += 'print(",".join(str(v) for v in vals))\n'
         r = subprocess.run(["python3", "-c", probe_src],
-                           capture_output=True, text=True, cwd=os.getcwd())
+                           capture_output=True, text=True, cwd=os.getcwd(),
+                           timeout=60)
         if r.returncode != 0:
             return False
         got_vals = r.stdout.strip().split(",")
