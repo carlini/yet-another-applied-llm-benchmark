@@ -2,9 +2,10 @@
 
 import httpx
 import pytest
+import threading
 
 from bench.llm import client as C
-from bench.llm.client import ChatModel, LLMError, _backoff_delay
+from bench.llm.client import ChatModel, LLMError, LLMAborted, _backoff_delay
 
 
 def test_backoff_grows_and_caps():
@@ -49,6 +50,23 @@ def _model(monkeypatch, script):
     return m, calls
 
 
+def _make_model(monkeypatch, script):
+    """Like _model but returns only the ChatModel instance (no call counter)."""
+    m = ChatModel(name="t", model_id="t", api_base="http://x/v1")
+
+    i = [0]
+    class FakeHTTP:
+        def post(self, path, json=None):
+            i[0] += 1
+            item = script[min(i[0] - 1, len(script) - 1)]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    monkeypatch.setattr(m, "_http", lambda: FakeHTTP())
+    return m
+
+
 OK_BODY = '{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":1,"completion_tokens":1},"model":"t"}'
 
 
@@ -77,3 +95,33 @@ def test_non_retryable_4xx_raises_immediately(monkeypatch):
     with pytest.raises(LLMError):
         m.chat("hi")
     assert calls["n"] == 1
+
+
+def test_abort_during_backoff(monkeypatch):
+    """When abort_event fires, chat() raises LLMAborted instead of exhausting retries."""
+    event = threading.Event()
+    m = _make_model(monkeypatch, [_Resp(429, "busy")])
+    # Fire the abort event after a short delay — while chat() is in backoff.
+    def fire_abort():
+        threading.Event().wait(0.05)
+        event.set()
+    threading.Thread(target=fire_abort, daemon=True).start()
+    with pytest.raises(LLMAborted):
+        m.chat("hi", abort_event=event)
+
+
+def test_no_abort_event_unchanged(monkeypatch):
+    """Without abort_event, retry behavior is bit-identical to before."""
+    m, calls = _model(monkeypatch, [_Resp(429, "busy")])
+    with pytest.raises(LLMError):
+        m.chat("hi")  # no abort_event arg
+    assert calls["n"] == C.MAX_RETRIES + 1
+
+
+def test_abort_before_call(monkeypatch):
+    """Pre-set abort_event raises LLMAborted without issuing HTTP call."""
+    event = threading.Event()
+    event.set()
+    m = _make_model(monkeypatch, [_Resp(200, OK_BODY)])
+    with pytest.raises(LLMAborted):
+        m.chat("hi", abort_event=event)

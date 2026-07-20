@@ -25,6 +25,7 @@ from .core.nodes import run_pipeline
 from .core.sandbox import Sandbox
 from .events import EventBus
 from .llm import build_model
+from .llm.client import LLMAborted
 from .registry import Registry
 from .store import Store
 
@@ -164,6 +165,15 @@ class Runner:
         if ctl:
             ctl.abort_event.set()
             ctl.pause_requested.set()
+            with ctl.cond:
+                ctl.cond.notify_all()
+
+    def shutdown(self) -> None:
+        """Signal every active run to abort — process-wide shutdown."""
+        for ctl in self._controls.values():
+            ctl.abort_event.set()
+            ctl.pause_requested.set()
+            ctl.stopping = True
             with ctl.cond:
                 ctl.cond.notify_all()
 
@@ -419,6 +429,8 @@ class Runner:
             detail = None
         except AttemptAborted:
             status, detail = "interrupted", "force-stopped"
+        except LLMAborted:
+            status, detail = "interrupted", "abort during backoff"
         except Exception as e:  # noqa: BLE001
             status = "error"
             detail = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"

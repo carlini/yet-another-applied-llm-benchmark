@@ -56,6 +56,10 @@ class LLMError(RuntimeError):
     pass
 
 
+class LLMAborted(LLMError):
+    """Raised when an abort event fires during backoff."""
+
+
 @dataclass
 class LLMResult:
     text: str
@@ -111,7 +115,8 @@ class ChatModel:
         return messages
 
     def chat(self, conversation, json_mode: bool = False, image=None,
-             max_tokens: int | None = None) -> LLMResult:
+             max_tokens: int | None = None,
+             abort_event: threading.Event | None = None) -> LLMResult:
         payload: dict = {
             "model": self.model_id,
             "messages": self._build_messages(conversation, image=image),
@@ -124,6 +129,8 @@ class ChatModel:
 
         last_err: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
+            if abort_event is not None and abort_event.is_set():
+                raise LLMAborted(f"aborted before attempt {attempt + 1}")
             start = time.time()
             try:
                 r = self._http().post("/chat/completions", json=payload)
@@ -134,7 +141,10 @@ class ChatModel:
                     delay = _backoff_delay(attempt)
                     log.warning("LLM connection error (try %d/%d), retrying in %.1fs: %s",
                                 attempt + 1, MAX_RETRIES + 1, delay, e)
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        abort_event.wait(delay)
+                    else:
+                        time.sleep(delay)
                     continue
                 break
             duration_ms = int((time.time() - start) * 1000)
@@ -148,7 +158,10 @@ class ChatModel:
                     log.warning("LLM %s (try %d/%d), backing off %.1fs%s",
                                 label, attempt + 1, MAX_RETRIES + 1, delay,
                                 f" (Retry-After={retry_after}s)" if retry_after else "")
-                    time.sleep(delay)
+                    if abort_event is not None:
+                        abort_event.wait(delay)
+                    else:
+                        time.sleep(delay)
                     continue
                 break
 

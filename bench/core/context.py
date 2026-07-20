@@ -56,7 +56,8 @@ class LLMHandle:
         start = time.time()
         try:
             result = self.model.chat(conversation, json_mode=json,
-                                     image=add_image, max_tokens=max_tokens)
+                                     image=add_image, max_tokens=max_tokens,
+                                     abort_event=self.ctx.abort_event)
         except Exception as e:
             self.ctx.record(StepRecord(
                 kind="llm", node=f"LLM[{self.role}]",

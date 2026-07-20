@@ -23,7 +23,8 @@ class DummyModel:
     hparams: dict = field(default_factory=dict)
 
     def chat(self, conversation, json_mode: bool = False, image=None,
-             max_tokens: int | None = None) -> LLMResult:
+             max_tokens: int | None = None,
+             abort_event: "threading.Event | None" = None) -> LLMResult:
         prompt = conversation if isinstance(conversation, str) else str(conversation[-1])
         self.calls.append(prompt)
         if self.delay:

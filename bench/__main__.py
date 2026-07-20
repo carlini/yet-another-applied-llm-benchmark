@@ -9,7 +9,42 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal as _signal
+import os as _os
+import threading as _threading
 import sys
+
+
+def install_serve_signal_handler(runner, grace_timeout=10):
+    """Install SIGINT/SIGTERM handler for serve mode.
+
+    First signal: calls runner.shutdown() and schedules forced exit.
+    Second signal (or grace timeout): os._exit(0).
+
+    Returns a dict ``{"shutting_down": bool}`` for test inspection.
+    """
+    _state = {"shutting_down": False}
+
+    def _handler(signum, frame):
+        sig_name = {7: "SIGBUS", 10: "SIGUSR1", 11: "SIGSEGV", 12: "SIGUSR2",
+                    13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM"}.get(
+            signum, f"signal-{signum}")
+        if _state["shutting_down"]:
+            _os._exit(0)
+
+        _state["shutting_down"] = True
+        print(f"\nReceived {sig_name}, shutting down...")
+        runner.shutdown()
+
+        def _force_exit():
+            _threading.Event().wait(grace_timeout)
+            _os._exit(0)
+        timer = _threading.Thread(target=_force_exit, daemon=True)
+        timer.start()
+
+    _signal.signal(_signal.SIGINT, _handler)
+    _signal.signal(_signal.SIGTERM, _handler)
+    return _state
 
 
 def main() -> int:
@@ -41,6 +76,11 @@ def main() -> int:
 
         from .web.app import create_app
         app = create_app(args.config)
+
+        # --- SIGINT / SIGTERM handler (defense-in-depth for serve mode) ---
+        _state = install_serve_signal_handler(app.state.runner)
+        # ------------------------------------------------------------------
+
         print(f"\n  ⚡ Benchmark UI:  http://{args.host}:{args.port}\n")
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
         return 0
