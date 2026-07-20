@@ -166,6 +166,15 @@ def run_agent(ctx: Context, goal: str, max_turns: int = DEFAULT_MAX_TURNS,
         args = call.get("args") or {}
         if not isinstance(args, dict):
             args = {}
+        # Accept the flat shape {"tool":"bash","cmd":"..."} that many models
+        # emit in addition to the documented nested shape
+        # {"tool":"bash","args":{"cmd":"..."}}. Explicit `args` wins over
+        # top-level fallback so mixed payloads stay unambiguous. Skip "tool"
+        # and "args" — they're call envelope keys, not tool arguments, and
+        # hoisting "args" would re-insert the args dict into itself.
+        for k, v in call.items():
+            if k not in ("tool", "args") and k not in args:
+                args[k] = v
 
         if tool == "finish":
             ctx.record(StepRecord("tool", "agent:finish", reply[:300],
