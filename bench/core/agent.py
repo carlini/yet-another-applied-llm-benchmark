@@ -240,16 +240,22 @@ def _dispatch_tool(ctx, sandbox, tool: str, args: dict, extra_tools) -> tuple[st
 
     if tool == "bash":
         cmd = args.get("cmd", "")
-        if not cmd:
+        if not isinstance(cmd, str):
+            return (f"ERROR: bash 'cmd' must be a string, got "
+                    f"{type(cmd).__name__} ({cmd!r})", False)
+        if not cmd.strip():
             return "ERROR: bash requires a 'cmd' argument", False
         out = sandbox.run({}, ["bash", "-lc", cmd])
         return (out if out.strip() else "(no output)"), True
 
     if tool == "write_file":
         path = args.get("path")
-        content = args.get("content", "")
         if not path:
             return "ERROR: write_file requires a 'path'", False
+        if "content" not in args or args["content"] is None:
+            return ("ERROR: write_file requires a 'content' string (pass empty "
+                    "string to clear the file)", False)
+        content = args["content"]
         if isinstance(content, (dict, list)):
             content = json.dumps(content, indent=2)
         sandbox.put_files({path: str(content).encode()})

@@ -189,3 +189,52 @@ def test_agent_nested_args_win_over_flat():
     ctx = Context(model=model, sandbox=sandbox)
     ok, _ = run_pipeline("goal" >> AgentRun(max_turns=4) >> PyEvaluator(check), ctx)
     assert ok
+
+
+def test_agent_bash_rejects_nonstring_cmd():
+    # Malformed JSON where cmd is not a string (e.g. an int) must produce a
+    # clean error the model can recover from, not an uncaught TypeError that
+    # kills the whole agent run.
+    model = SequenceModel([
+        '```json\n{"tool":"bash","cmd":42}\n```',
+        tool("bash", cmd="echo ok > f.txt"),
+        tool("finish"),
+    ])
+    sandbox = FakeSandbox()
+
+    def check():
+        return open("f.txt").read().strip() == "ok"
+
+    ctx = Context(model=model, sandbox=sandbox)
+    ok, _ = run_pipeline("g" >> AgentRun(max_turns=6) >> PyEvaluator(check), ctx)
+    assert ok
+
+
+def test_agent_write_file_rejects_missing_content():
+    # write_file must error when `content` is missing OR explicitly null,
+    # rather than silently writing "" or the literal string "None". Verify
+    # by spying on the recorded steps: both bad calls must be rejected
+    # with ok=False and an error message mentioning content.
+    steps = []
+    model = SequenceModel([
+        # missing content key
+        '```json\n{"tool":"write_file","args":{"path":"a.txt"}}\n```',
+        # explicit content=null
+        '```json\n{"tool":"write_file","args":{"path":"b.txt","content":null}}\n```',
+        tool("write_file", path="c.txt", content="real"),
+        tool("finish"),
+    ])
+    sandbox = FakeSandbox()
+    ctx = Context(model=model, sandbox=sandbox, on_step=steps.append)
+
+    def check():
+        return True
+    ok, _ = run_pipeline("g" >> AgentRun(max_turns=8) >> PyEvaluator(check), ctx)
+    assert ok
+    write_steps = [s for s in steps if s.node == "agent:write_file"]
+    assert len(write_steps) >= 3
+    # The first two calls (missing/null content) must be rejected.
+    assert write_steps[0].ok is False
+    assert "content" in write_steps[0].output_text.lower()
+    assert write_steps[1].ok is False
+    assert "content" in write_steps[1].output_text.lower()
