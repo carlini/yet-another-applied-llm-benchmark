@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import random
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Iterator
 
 import httpx
 
@@ -53,11 +55,20 @@ def _parse_retry_after(response: "httpx.Response") -> float | None:
 
 
 class LLMError(RuntimeError):
-    pass
+    """Carries optional `partial` output accumulated before a mid-stream failure.
+
+    Empty for pre-stream errors and for the synchronous chat() path. Set by
+    chat_stream() when the connection drops after one or more chunks have
+    been received, so callers can surface partial thinking to the UI.
+    """
+
+    def __init__(self, *args, partial: str = ""):
+        super().__init__(*args)
+        self.partial = partial
 
 
 class LLMAborted(LLMError):
-    """Raised when an abort event fires during backoff."""
+    """Raised when an abort event fires during backoff or between stream chunks."""
 
 
 @dataclass
@@ -67,6 +78,19 @@ class LLMResult:
     completion_tokens: int = 0
     duration_ms: int = 0
     model: str = ""
+
+
+@dataclass
+class LLMStreamChunk:
+    """One streaming delta from chat_stream. Either field may be empty.
+
+    APIs that split reasoning from answer (DeepSeek-R1, Qwen3 via vLLM) fill
+    `reasoning_content` and `content` separately. APIs that emit a single
+    content stream fill only `content`; thinking tokens there are detected
+    downstream by the ThinkingClassifier (see bench/core/extract.py).
+    """
+    reasoning_content: str = ""
+    content: str = ""
 
 
 @dataclass
@@ -186,6 +210,130 @@ class ChatModel:
                 model=data.get("model", self.model_id),
             )
         raise LLMError(f"LLM request failed after {MAX_RETRIES + 1} attempts: {last_err}")
+
+    # ------------------------------------------------------------------
+
+    def chat_stream(self, conversation, json_mode: bool = False, image=None,
+                    max_tokens: int | None = None,
+                    abort_event: threading.Event | None = None
+                    ) -> Iterator[LLMStreamChunk]:
+        """Streaming variant of chat(). Yields LLMStreamChunk deltas as the
+        upstream API emits them.
+
+        Pre-stream failures (connection refused, 401, retryable HTTP status)
+        retry with the same backoff as chat(). Once the first 200 response
+        arrives, no further retry: mid-stream failures raise LLMError whose
+        `.partial` carries any reasoning + answer text accumulated before the
+        drop, so callers can persist partial thinking for debugging (KTD3).
+        """
+        payload: dict = {
+            "model": self.model_id,
+            "messages": self._build_messages(conversation, image=image),
+            "stream": True,
+        }
+        payload.update(self.hparams or {})
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        last_err: Exception | None = None
+        for attempt in range(MAX_RETRIES + 1):
+            if abort_event is not None and abort_event.is_set():
+                raise LLMAborted(f"aborted before attempt {attempt + 1}")
+            try:
+                stream_ctx = self._http().stream(
+                    "POST", "/chat/completions", json=payload)
+                with stream_ctx as r:
+                    if r.status_code in RETRYABLE_STATUS:
+                        last_err = LLMError(
+                            f"HTTP {r.status_code}: {r.text[:500]}"
+                            if hasattr(r, "text") else f"HTTP {r.status_code}"
+                        )
+                        if attempt < MAX_RETRIES:
+                            retry_after = _parse_retry_after(r)
+                            delay = _backoff_delay(attempt, retry_after)
+                            label = ("overloaded (429)" if r.status_code == 429
+                                     else f"HTTP {r.status_code}")
+                            log.warning("LLM stream %s (try %d/%d), backing off %.1fs%s",
+                                        label, attempt + 1, MAX_RETRIES + 1, delay,
+                                        f" (Retry-After={retry_after}s)" if retry_after else "")
+                            if abort_event is not None:
+                                abort_event.wait(delay)
+                            else:
+                                time.sleep(delay)
+                            continue
+                        raise last_err
+                    if r.status_code != 200:
+                        raise LLMError(f"HTTP {r.status_code}")
+
+                    # Stream body committed — no further retry. Surface partial
+                    # output via LLMError.partial if the connection drops.
+                    partial_rc: list[str] = []
+                    partial_cc: list[str] = []
+                    try:
+                        for line in r.iter_lines():
+                            if abort_event is not None and abort_event.is_set():
+                                raise LLMAborted("aborted mid-stream")
+                            if not line or line.startswith(":"):
+                                continue
+                            if not line.startswith("data"):
+                                continue
+                            data_str = line[5:].lstrip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                evt = json.loads(data_str)
+                            except (ValueError, TypeError):
+                                continue
+                            choices = evt.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            rc = delta.get("reasoning_content") or ""
+                            cc = delta.get("content") or ""
+                            if rc:
+                                partial_rc.append(rc)
+                            if cc:
+                                partial_cc.append(cc)
+                            if rc or cc:
+                                yield LLMStreamChunk(reasoning_content=rc, content=cc)
+                    except LLMAborted:
+                        raise
+                    except (httpx.HTTPError, httpx.StreamError) as e:
+                        partial = _join_partial(partial_rc, partial_cc)
+                        raise LLMError(
+                            f"LLM stream failed mid-stream: {e}",
+                            partial=partial,
+                        ) from e
+                    return  # success
+            except httpx.HTTPError as e:
+                # Pre-stream: connection failure entering the context manager.
+                last_err = e
+                if attempt < MAX_RETRIES:
+                    delay = _backoff_delay(attempt)
+                    log.warning("LLM stream connection error (try %d/%d), retrying in %.1fs: %s",
+                                attempt + 1, MAX_RETRIES + 1, delay, e)
+                    if abort_event is not None:
+                        abort_event.wait(delay)
+                    else:
+                        time.sleep(delay)
+                    continue
+                raise LLMError(
+                    f"LLM stream failed after {MAX_RETRIES + 1} attempts: {e}"
+                ) from e
+        raise LLMError(
+            f"LLM stream failed after {MAX_RETRIES + 1} attempts: {last_err}"
+        )
+
+
+def _join_partial(rc_parts: list[str], cc_parts: list[str]) -> str:
+    """Join accumulated reasoning and answer text for LLMError.partial."""
+    rc = "".join(rc_parts)
+    cc = "".join(cc_parts)
+    if rc and cc:
+        return rc + "\n---\n" + cc
+    return rc or cc
 
 
 def _image_to_png_bytes(image) -> bytes:
