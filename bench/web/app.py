@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..config import load_config
+from ..core import streaming as streaming_mod
 from ..events import EventBus
 from ..registry import Registry
 from ..runner import Runner
@@ -203,6 +205,62 @@ def create_app(config_path: str | None = None, base_dir: str | None = None) -> F
     def retry_attempt(attempt_id: int):
         runner.retry_attempt(attempt_id)
         return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # streaming snapshots (polled by the UI for live thinking display)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/steps/{step_id}/streaming")
+    def step_streaming(step_id: int):
+        """Snapshot of an in-flight or completed step's thinking/answer.
+
+        Resolution order:
+        1. Live entry in the process-wide accumulator (running, partial
+           text accumulated so far).
+        2. Finalized accumulator entry (running:false, done:true; the
+           snapshot stays readable until release()).
+        3. No accumulator entry — fall back to the persisted step row's
+           meta.thinking and output_text. Done:true when ok is True or
+           False; done:false when the row is still NULL (ambiguous: the
+           row pre-exists but we have no live state).
+
+        The endpoint does no streaming of its own — it is a snapshot
+        reader polled by the browser.
+        """
+        snap = streaming_mod.ACCUMULATOR.get(step_id)
+        if snap is not None:
+            return {
+                "step_id": step_id,
+                "running": snap["running"],
+                "done": not snap["running"],
+                "thinking": snap["thinking"],
+                "answer": snap["answer"],
+                "error": snap.get("error"),
+                "ok": None,
+            }
+        # No live entry — read the row.
+        row = store._conn().execute(
+            "SELECT ok, output_text, meta FROM steps WHERE id=?",
+            (step_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "step not found")
+        try:
+            meta = json.loads(row["meta"]) if row["meta"] else {}
+        except (ValueError, TypeError):
+            meta = {}
+        ok_raw = row["ok"]
+        ok = None if ok_raw is None else bool(ok_raw)
+        done = ok_raw is not None  # NULL ok = pre-inserted/ambiguous
+        return {
+            "step_id": step_id,
+            "running": False,
+            "done": done,
+            "thinking": meta.get("thinking", ""),
+            "answer": row["output_text"] or "",
+            "error": meta.get("error"),
+            "ok": ok,
+            "partial": meta.get("partial", False),
+        }
 
     # ------------------------------------------------------------------
     # comparison
