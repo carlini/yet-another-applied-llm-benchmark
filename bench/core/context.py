@@ -15,7 +15,7 @@ from typing import Callable, Optional
 
 from .extract import ThinkingClassifier, strip_thinking
 from .sandbox import Sandbox
-from .streaming import ACCUMULATOR
+from . import streaming as streaming_mod
 
 PYTHON_ENV = "python3"
 
@@ -70,7 +70,7 @@ class LLMHandle:
         # when no on_step_start is wired (e.g. in framework_tests); the
         # streaming code still runs, thinking just isn't observable live.
         step_id = self.ctx.open_step("llm", node, input_text)
-        acc = getattr(self.ctx, "_accumulator", None) or ACCUMULATOR
+        acc = getattr(self.ctx, "_accumulator", None) or streaming_mod.ACCUMULATOR
         classifier = ThinkingClassifier()
         if step_id is not None:
             acc.register(step_id)

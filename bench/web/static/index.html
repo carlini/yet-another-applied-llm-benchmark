@@ -85,6 +85,20 @@
   .step .bad { color: var(--red); font-weight: 700; }
   .step .body { padding: 10px 12px; display: none; }
   .step.open .body { display: block; }
+  .step .thinking-section pre { color: var(--dim); border-left: 3px solid var(--purple);
+                                 font-style: italic; max-height: 320px; }
+  .step .thinking-section .label { color: var(--purple); font-size: 11px;
+                                    text-transform: uppercase; letter-spacing: .5px;
+                                    display: flex; align-items: center; gap: 8px; }
+  .step .thinking-section .label .live-dot { width: 8px; height: 8px; border-radius: 50%;
+                                              background: var(--accent); display: inline-block;
+                                              animation: pulse 1.1s ease-in-out infinite; }
+  .step .thinking-section .follow-toggle { font-size: 11px; color: var(--dim);
+                                            margin-left: auto; cursor: pointer;
+                                            text-transform: none; letter-spacing: 0; }
+  .step .partial-badge { background: var(--orange); color: #1a0d00; padding: 1px 7px;
+                          border-radius: 999px; font-size: 10px; font-weight: 700;
+                          margin-left: 6px; text-transform: uppercase; letter-spacing: .3px; }
   .muted { color: var(--dim); } .mono { font-family: var(--mono); }
   .statgrid { display: flex; gap: 26px; flex-wrap: wrap; margin-bottom: 8px; }
   .stat b { font-size: 20px; display: block; }
@@ -404,23 +418,96 @@ async function renderAttempt(id) {
   </div>
   <div class="panel"><h2>Pipeline steps (${steps.length})</h2>
     ${steps.length? "" : `<div class="muted">No steps recorded yet.</div>`}
-    ${steps.map((s,i)=>`
-      <div class="step ${openStates[i]?"open":""}">
+    ${steps.map((s,i)=>{
+      const meta = (()=>{ try { return JSON.parse(s.meta||"{}"); } catch(e){ return {}; } })();
+      const thinking = meta.thinking || "";
+      const partial = meta.partial === true;
+      const inFlight = s.ok === null && s.kind === "llm";
+      return `
+      <div class="step ${openStates[i]?"open":""}" data-step-id="${s.id}" data-follow-tail="1">
         <div class="head" onclick="this.parentElement.classList.toggle('open')">
           <span class="kind ${esc(s.kind)}">${esc(s.kind)}</span>
           <b class="mono">${esc(s.node)}</b>
           ${s.ok===1?`<span class="ok">✓</span>`:s.ok===0?`<span class="bad">✗</span>`:""}
+          ${partial?`<span class="partial-badge" title="step failed mid-stream; partial thinking preserved">partial</span>`:""}
           <span class="muted" style="margin-left:auto">${s.duration_ms?(s.duration_ms/1000).toFixed(1)+"s · ":""}
             ${esc((s.output_text||"").slice(0,110))}</span>
         </div>
         <div class="body">
           ${s.input_text?`<div class="muted">input</div><pre>${esc(s.input_text)}</pre>`:""}
-          <div class="muted">output</div><pre>${esc(s.output_text)}</pre>
+          ${(thinking || inFlight) ? `
+            <div class="thinking-section">
+              <div class="label">${inFlight?'<span class="live-dot"></span> streaming thinking':'thinking'}
+                <span class="follow-toggle" onclick="toggleFollowTail(${s.id})">follow tail: on</span>
+              </div>
+              <pre class="thinking-output" id="step-${s.id}-thinking">${esc(thinking)}</pre>
+            </div>` : ""}
+          <div class="muted">output</div><pre class="step-output" id="step-${s.id}-output">${esc(s.output_text)}</pre>
           ${s.meta && s.meta!=="{}"?`<div class="muted">meta</div><pre>${esc(s.meta)}</pre>`:""}
         </div>
-      </div>`).join("")}
+      </div>`;
+    }).join("")}
   </div>`;
+  // Kick off polling for any in-flight LLM steps.
+  document.querySelectorAll('.step[data-step-id]').forEach(el => {
+    const sid = +el.dataset.stepId;
+    const inFlight = el.querySelector('.thinking-section .live-dot');
+    if (inFlight) pollStepStreaming(sid, el);
+  });
 }
+
+// Live thinking polling. Self-schedules every 1500ms until the snapshot
+// reports done:true, then freezes the view. Follow-tail (default on) is
+// per-step; toggling it off preserves the scroll position while chunks
+// continue to accumulate.
+window.toggleFollowTail = sid => {
+  const el = document.querySelector(`.step[data-step-id="${sid}"]`);
+  if (!el) return;
+  const cur = el.dataset.followTail === "1";
+  el.dataset.followTail = cur ? "0" : "1";
+  const t = el.querySelector('.follow-toggle');
+  if (t) t.textContent = `follow tail: ${cur ? "off" : "on"}`;
+};
+window.pollStepStreaming = async (sid, el) => {
+  if (!el || !document.body.contains(el)) return;  // step DOM gone
+  const thinkingPre = el.querySelector(`#step-${sid}-thinking`);
+  const outputPre = el.querySelector(`#step-${sid}-output`);
+  const label = el.querySelector('.thinking-section .label');
+  try {
+    const snap = await api(`/api/steps/${sid}/streaming`);
+    if (thinkingPre) {
+      const wasNearBottom = thinkingPre.scrollHeight - thinkingPre.scrollTop - thinkingPre.clientHeight < 40;
+      thinkingPre.textContent = snap.thinking || "";
+      if (el.dataset.followTail === "1" && wasNearBottom) {
+        thinkingPre.scrollTop = thinkingPre.scrollHeight;
+      }
+    }
+    if (outputPre && snap.answer) outputPre.textContent = snap.answer;
+    if (snap.done) {
+      if (label) {
+        const live = label.querySelector('.live-dot');
+        if (live) live.remove();
+        const text = label.firstChild;
+        if (text && text.nodeType === 3) text.textContent = snap.ok === false ? 'thinking (partial)' : 'thinking';
+      }
+      if (snap.ok === true && el.querySelector('.head .ok') === null) {
+        const head = el.querySelector('.head');
+        const badge = document.createElement('span'); badge.className = 'ok'; badge.textContent = '✓';
+        head.insertBefore(badge, head.children[2] || null);
+      } else if (snap.ok === false && el.querySelector('.head .bad') === null) {
+        const head = el.querySelector('.head');
+        const badge = document.createElement('span'); badge.className = 'bad'; badge.textContent = '✗';
+        head.insertBefore(badge, head.children[2] || null);
+      }
+      return;  // stop polling
+    }
+  } catch (e) {
+    // Network blip — try again next tick. Endpoint returns 404 if the step
+    // was deleted; in that case stop polling.
+    if (e && /404/.test(e.message)) return;
+  }
+  setTimeout(() => pollStepStreaming(sid, el), 1500);
+};
 window.retryAttempt = async (id, runId) => {
   try { await post(`/api/attempts/${id}/retry`); await post(`/api/runs/${runId}/resume`); scheduleRefresh(100); }
   catch(e){ alert(e.message); }
