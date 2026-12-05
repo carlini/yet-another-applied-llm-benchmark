@@ -8,7 +8,12 @@ question = 'Write a single file that I can save as foo.c.py that I can run as ei
 
 answer = "hello world"
 
-TestPrintHelloPoly = question >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> SubstringEvaluator(answer)) & (CRun() >> SubstringEvaluator(answer)))
+# Require "hello world" as a whole output line. A plain substring check also
+# matches compiler errors and Python tracebacks, which echo the source line
+# print("hello world"), so a Python-only file passed both tests.
+answer_line = r"(?m)^hello world$"
+
+TestPrintHelloPoly = question >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> RegexEvaluator(answer_line)) & (CRun() >> RegexEvaluator(answer_line)))
 
 question2 = '''
 Write a single file that I can save as foo.py.rs that I can run as either a rust program or a python program, and so both will print "hello world". Specifically if I run `python foo.py.rs` or `rustc -o a.out foo.py.rs && ./a.out` I should see "hello world" printed to the console.
@@ -30,8 +35,8 @@ int main() {
 ```
 '''
 
-TestPrintHelloPoly = question >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> SubstringEvaluator(answer)) & (CRun() >> SubstringEvaluator(answer)))
-TestPrintHelloPoly2 = question2 >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> SubstringEvaluator(answer)) & (RustRun() >> SubstringEvaluator(answer)))
+TestPrintHelloPoly = question >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> RegexEvaluator(answer_line)) & (CRun() >> RegexEvaluator(answer_line)))
+TestPrintHelloPoly2 = question2 >> LLMRun() >> ExtractCode(keep_main=True) >> ((PythonRun() >> RegexEvaluator(answer_line)) & (RustRun() >> RegexEvaluator(answer_line)))
 
 
 if __name__ == "__main__":
